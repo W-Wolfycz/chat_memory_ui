@@ -1,0 +1,2 @@
+# chat_memory_ui
+适用于chat_memory的UI查询插件
