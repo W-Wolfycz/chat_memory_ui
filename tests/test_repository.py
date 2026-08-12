@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from chat_memory_ui.repository import ChatMemoryRepository, DatabaseUnavailableError
+
+
+SCHEMA = """
+CREATE TABLE chat_memory_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    umo TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    message_id TEXT,
+    pair_id TEXT,
+    llm_status TEXT NOT NULL DEFAULT '',
+    content_kind TEXT NOT NULL DEFAULT '[]',
+    platform_id TEXT,
+    platform_name TEXT,
+    message_type TEXT,
+    session_id TEXT,
+    self_id TEXT,
+    group_id TEXT,
+    sender_nickname TEXT,
+    raw_timestamp INTEGER,
+    at_id TEXT,
+    reply_id TEXT,
+    forward_id TEXT,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    persona_id TEXT,
+    turn_id TEXT,
+    send_status TEXT NOT NULL DEFAULT '',
+    relation_data TEXT
+)
+"""
+
+
+def make_database(path: Path) -> None:
+    connection = sqlite3.connect(path)
+    connection.execute(SCHEMA)
+    connection.execute("PRAGMA user_version = 3")
+    rows = [
+        (
+            "bot:FriendMessage:u1", "cid-a", "u1", "user",
+            "你好 ⟦CM_AT:0⟧", "m1", None, "llm_success", '["text"]',
+            "bot", "aiocqhttp", "FriendMessage", "u1", "bot-id", "", "Zulu-old",
+            1, None, None, None, "2026-08-10 01:00:00", "persona-a", "turn-a", "",
+            json.dumps({"v": 1, "mentions": [{"nickname": "Bob"}], "reply": None}, ensure_ascii=False),
+        ),
+        (
+            "bot:FriendMessage:u1", "cid-a", "u1", "assistant",
+            "你好，Alice", None, "m1", "llm_success", '["text"]',
+            "bot", "aiocqhttp", "FriendMessage", "u1", "bot-id", "", "Alpha-new",
+            2, None, None, None, "2026-08-10 01:00:01", "persona-a", "turn-a", "send_attempted", None,
+        ),
+        (
+            "bot:GroupMessage:g1", "cid-b", "u2", "user",
+            "只有图片", "m2", None, "", '["image"]',
+            "bot", "aiocqhttp", "GroupMessage", "g1", "bot-id", "g1", "Carol",
+            3, None, None, None, "2026-08-11 02:00:00", None, "turn-b", "", None,
+        ),
+        (
+            "bot:GroupMessage:g1", "cid-b", "u2", "assistant",
+            "主动消息", None, None, "proactive", '["text"]',
+            "bot", "aiocqhttp", "GroupMessage", "g1", "bot-id", "g1", "Carol",
+            4, None, None, None, "2026-08-12 03:00:00", None, "turn-c", "prepared", None,
+        ),
+    ]
+    connection.executemany(
+        """
+        INSERT INTO chat_memory_records (
+            umo, conversation_id, user_id, role, content, message_id, pair_id,
+            llm_status, content_kind, platform_id, platform_name, message_type,
+            session_id, self_id, group_id, sender_nickname, raw_timestamp,
+            at_id, reply_id, forward_id, created_at, persona_id, turn_id,
+            send_status, relation_data
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        rows,
+    )
+    connection.commit()
+    connection.close()
+
+
+class RepositoryTestCase(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "chat_memory.db"
+        make_database(self.db_path)
+        self.repository = ChatMemoryRepository(
+            self.db_path,
+            timezone=timezone(timedelta(hours=8), name="Asia/Shanghai"),
+        )
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_overview_and_health(self):
+        overview = asyncio.run(self.repository.overview())
+        self.assertEqual(overview["summary"]["total_records"], 4)
+        self.assertEqual(overview["summary"]["total_conversations"], 2)
+        self.assertEqual(overview["summary"]["total_users"], 2)
+        self.assertEqual(overview["database"]["user_version"], 3)
+        self.assertEqual(overview["database"]["mode"], "wal_aware")
+
+        health = asyncio.run(self.repository.health())
+        self.assertTrue(health["healthy"])
+        self.assertEqual(health["total_records"], 4)
+
+    def test_query_filters_and_renders_relations(self):
+        result = asyncio.run(
+            self.repository.query(
+                {
+                    "keyword": "Bob",
+                    "llm_status": "llm_success",
+                    "content_kind": "text",
+                    "page": 1,
+                    "page_size": 20,
+                }
+            )
+        )
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["items"][0]["content"], "你好 @Bob")
+        self.assertEqual(result["items"][0]["created_at"], "2026-08-10 09:00:00")
+
+    def test_empty_status_persona_and_paired_only(self):
+        no_llm = asyncio.run(
+            self.repository.query({"llm_status": "__empty__", "page_size": 50})
+        )
+        self.assertEqual([item["record_id"] for item in no_llm["items"]], [3])
+
+        legacy_persona = asyncio.run(
+            self.repository.query({"persona_id": "__empty__", "page_size": 50})
+        )
+        self.assertEqual(legacy_persona["total"], 2)
+
+        paired = asyncio.run(
+            self.repository.query({"paired_only": True, "page_size": 50})
+        )
+        self.assertEqual(paired["total"], 2)
+        self.assertEqual({item["turn_id"] for item in paired["items"]}, {"turn-a"})
+
+    def test_facets_are_scoped(self):
+        facets = asyncio.run(
+            self.repository.facets(
+                {"umo": "bot:FriendMessage:u1", "conversation_id": "cid-a"}
+            )
+        )
+        self.assertEqual(len(facets["users"]), 1)
+        self.assertEqual(facets["users"][0]["nickname"], "Alpha-new")
+        self.assertEqual(facets["conversations"][0]["value"], "cid-a")
+
+    def test_facets_are_mutually_scoped_and_nickname_tracks_latest_match(self):
+        user_facets = asyncio.run(
+            self.repository.facets(
+                {"umo": "bot:FriendMessage:u1", "role": "user"}
+            )
+        )
+        self.assertEqual(user_facets["users"][0]["nickname"], "Zulu-old")
+        self.assertEqual(
+            {item["value"] for item in user_facets["roles"]},
+            {"user", "assistant"},
+        )
+        self.assertEqual(
+            {item["value"] for item in user_facets["statuses"]},
+            {"llm_success"},
+        )
+
+        assistant_facets = asyncio.run(
+            self.repository.facets(
+                {"umo": "bot:FriendMessage:u1", "role": "assistant"}
+            )
+        )
+        self.assertEqual(assistant_facets["users"][0]["nickname"], "Alpha-new")
+        self.assertEqual(
+            {item["value"] for item in assistant_facets["kinds"]},
+            {"text"},
+        )
+
+    def test_corrupt_wal_fallback_is_reported(self):
+        original_connect = self.repository._connect
+
+        def fake_connect(*, immutable: bool):
+            if not immutable:
+                raise sqlite3.DatabaseError("database disk image is malformed")
+            return original_connect(immutable=True)
+
+        with patch.object(self.repository, "_connect", side_effect=fake_connect):
+            result = asyncio.run(self.repository.overview())
+        self.assertEqual(result["database"]["mode"], "main_snapshot")
+        self.assertIn("WAL/SHM", result["database"]["warning"])
+
+    def test_corrupt_database_without_fallback_fails(self):
+        repository = ChatMemoryRepository(
+            self.db_path, allow_immutable_fallback=False
+        )
+
+        def fail_connect(*, immutable: bool):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        with patch.object(repository, "_connect", side_effect=fail_connect):
+            with self.assertRaisesRegex(DatabaseUnavailableError, "不可读"):
+                asyncio.run(repository.health())
+
+    def test_query_rejects_bad_time_range(self):
+        with self.assertRaisesRegex(ValueError, "起始时间"):
+            asyncio.run(
+                self.repository.query(
+                    {
+                        "since": "2026-08-12T10:00",
+                        "until": "2026-08-11T10:00",
+                    }
+                )
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

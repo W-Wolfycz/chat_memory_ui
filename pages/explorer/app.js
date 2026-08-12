@@ -1,0 +1,617 @@
+const PLUGIN_NAME = 'chat_memory_ui';
+const bridge = window.AstrBotPluginPage || null;
+
+const state = {
+  about: null,
+  settings: null,
+  overview: null,
+  facets: null,
+  page: 1,
+  pageCount: 0,
+  total: 0,
+  loading: false,
+  requestToken: 0,
+  facetRequestToken: 0,
+  lastQuery: null,
+};
+
+const FACET_SELECTORS = [
+  '#filter-umo',
+  '#filter-conversation',
+  '#filter-user',
+  '#filter-persona',
+  '#filter-role',
+  '#filter-status',
+  '#filter-kind',
+  '#filter-platform',
+  '#filter-message-type',
+];
+
+const $ = (selector) => document.querySelector(selector);
+
+async function apiGet(endpoint, params = {}) {
+  if (bridge && typeof bridge.apiGet === 'function') return bridge.apiGet(endpoint, params);
+  const search = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== '') search.set(key, String(value));
+  });
+  const suffix = search.toString() ? `?${search}` : '';
+  const response = await fetch(`/api/plug/${PLUGIN_NAME}/${endpoint}${suffix}`);
+  return response.json();
+}
+
+async function apiPost(endpoint, body) {
+  if (bridge && typeof bridge.apiPost === 'function') return bridge.apiPost(endpoint, body);
+  const response = await fetch(`/api/plug/${PLUGIN_NAME}/${endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return response.json();
+}
+
+function unwrap(response) {
+  if (response === null || response === undefined) {
+    throw new Error('服务端没有返回数据');
+  }
+  if (response.success === false || response.status === 'error') {
+    throw new Error(response.error || response.message || '服务端查询失败');
+  }
+  if (response.success === true) {
+    return Object.prototype.hasOwnProperty.call(response, 'data')
+      ? response.data
+      : response;
+  }
+  if (response.status === 'ok' && Object.prototype.hasOwnProperty.call(response, 'data')) {
+    return response.data;
+  }
+  // AstrBot 4.26.x Plugin Page 父窗口会把 response.data.data 自动解包，
+  // Bridge 模式下这里收到的就是业务 payload；直接 fetch 才会收到 success envelope。
+  if (typeof response === 'object') return response;
+  throw new Error(`服务端返回了无法识别的数据：${String(response)}`);
+}
+
+function formatNumber(value) {
+  return new Intl.NumberFormat('zh-CN').format(Number(value || 0));
+}
+
+function formatBytes(value) {
+  const amount = Number(value || 0);
+  if (amount < 1024) return `${amount} B`;
+  if (amount < 1024 ** 2) return `${(amount / 1024).toFixed(1)} KB`;
+  if (amount < 1024 ** 3) return `${(amount / 1024 ** 2).toFixed(1)} MB`;
+  return `${(amount / 1024 ** 3).toFixed(2)} GB`;
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#039;');
+}
+
+function highlight(value, keyword) {
+  const text = String(value ?? '');
+  const needle = String(keyword || '');
+  if (!needle) return escapeHtml(text);
+  const lower = text.toLocaleLowerCase();
+  const lowerNeedle = needle.toLocaleLowerCase();
+  const parts = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const index = lower.indexOf(lowerNeedle, cursor);
+    if (index < 0) break;
+    parts.push(escapeHtml(text.slice(cursor, index)));
+    parts.push(`<mark>${escapeHtml(text.slice(index, index + needle.length))}</mark>`);
+    cursor = index + needle.length;
+  }
+  parts.push(escapeHtml(text.slice(cursor)));
+  return parts.join('');
+}
+
+function showToast(message, type = '') {
+  const toast = document.createElement('div');
+  toast.className = `toast ${type}`.trim();
+  toast.textContent = message;
+  $('#toast-stack').appendChild(toast);
+  window.setTimeout(() => toast.remove(), 3600);
+}
+
+function setDatabaseState(database, error = '') {
+  const dot = $('#sidebar-status-dot');
+  const text = $('#sidebar-status-text');
+  const banner = $('#database-banner');
+  dot.classList.remove('ok', 'warning', 'error');
+  banner.classList.remove('error');
+
+  if (error) {
+    dot.classList.add('error');
+    text.textContent = '数据库不可用';
+    $('#database-banner-title').textContent = '数据库不可用';
+    $('#database-banner-copy').textContent = error;
+    banner.classList.add('error');
+    banner.classList.remove('hidden');
+    return;
+  }
+  if (!database) return;
+  if (database.mode === 'main_snapshot') {
+    dot.classList.add('warning');
+    text.textContent = '主库快照模式';
+    $('#database-banner-title').textContent = '已回退到主库快照';
+    $('#database-banner-copy').textContent = database.warning || 'WAL 旁路文件未参与当前查询。';
+    banner.classList.remove('hidden');
+  } else {
+    dot.classList.add('ok');
+    text.textContent = 'WAL 感知只读';
+    banner.classList.add('hidden');
+  }
+}
+
+function metricCard(icon, tone, value, label) {
+  return `
+    <article class="metric-card">
+      <div class="metric-icon ${tone}">${icon}</div>
+      <div class="metric-value">${escapeHtml(formatNumber(value))}</div>
+      <div class="metric-label">${escapeHtml(label)}</div>
+    </article>`;
+}
+
+const icons = {
+  records: '<svg viewBox="0 0 24 24"><path d="M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>',
+  source: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="7" cy="6" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="17" cy="18" r="1"/></svg>',
+  conversation: '<svg viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-5 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/></svg>',
+  users: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M3 21v-2a6 6 0 0 1 12 0v2M16 4.5a4 4 0 0 1 0 7M17 15a6 6 0 0 1 4 5.7"/></svg>',
+};
+
+function renderOverview(data) {
+  state.overview = data;
+  const summary = data.summary || {};
+  $('#metrics-grid').innerHTML = [
+    metricCard(icons.records, '', summary.total_records, '归档记录'),
+    metricCard(icons.source, 'teal', summary.total_umos, 'UMO 来源'),
+    metricCard(icons.conversation, '', summary.total_conversations, 'Conversation'),
+    metricCard(icons.users, 'amber', summary.total_users, '独立用户'),
+  ].join('');
+
+  renderActivity(data.daily || []);
+  renderDistribution(data.roles || {}, data.statuses || {});
+  renderDatabaseDetails(data.database || {});
+  setDatabaseState(data.database);
+}
+
+function renderActivity(daily) {
+  const chart = $('#activity-chart');
+  if (!daily.length) {
+    chart.innerHTML = '<div class="empty-state compact">近 30 天没有记录</div>';
+    $('#activity-total').textContent = '0 条';
+    return;
+  }
+  const maximum = Math.max(...daily.map((item) => Number(item.count || 0)), 1);
+  const total = daily.reduce((sum, item) => sum + Number(item.count || 0), 0);
+  $('#activity-total').textContent = `${formatNumber(total)} 条`;
+  chart.innerHTML = daily.map((item, index) => {
+    const height = Math.max(3, Math.round((Number(item.count || 0) / maximum) * 190));
+    const showLabel = index % 5 === 0 || index === daily.length - 1;
+    return `<div class="chart-bar-wrap" title="${escapeHtml(item.day)} · ${formatNumber(item.count)} 条">
+      <div class="chart-bar" style="height:${height}px"></div>
+      <div class="chart-day">${showLabel ? escapeHtml(String(item.day).slice(5)) : ''}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderDistribution(roles, statuses) {
+  const groups = [
+    { title: 'ROLE', values: roles, tone: '' },
+    { title: 'LLM STATUS', values: statuses, tone: 'teal' },
+  ];
+  $('#distribution-content').innerHTML = groups.map((group) => {
+    const entries = Object.entries(group.values).sort((a, b) => Number(b[1]) - Number(a[1]));
+    const max = Math.max(...entries.map(([, amount]) => Number(amount)), 1);
+    const rows = entries.slice(0, 6).map(([label, amount]) => `
+      <div class="progress-row">
+        <div class="progress-label" title="${escapeHtml(label)}">${escapeHtml(label)}</div>
+        <div class="progress-track"><div class="progress-fill ${group.tone}" style="width:${Math.max(2, Number(amount) / max * 100)}%"></div></div>
+        <div class="progress-value">${formatNumber(amount)}</div>
+      </div>`).join('');
+    return `<div class="distribution-group"><div class="distribution-title"><span>${group.title}</span><span>${entries.length} 类</span></div>${rows || '<div class="empty-state compact">暂无数据</div>'}</div>`;
+  }).join('');
+}
+
+function renderDatabaseDetails(database) {
+  $('#database-details').innerHTML = `
+    <div><dt>路径</dt><dd title="${escapeHtml(database.path || '')}">${escapeHtml(database.path || '—')}</dd></div>
+    <div><dt>读取模式</dt><dd>${escapeHtml(database.mode || '—')}</dd></div>
+    <div><dt>Schema</dt><dd>user_version=${escapeHtml(database.user_version ?? '—')}</dd></div>
+    <div><dt>Journal</dt><dd>${escapeHtml(database.journal_mode || '—')} · 主库 ${escapeHtml(formatBytes(database.main_size))} · WAL ${escapeHtml(formatBytes(database.wal_size))}</dd></div>`;
+}
+
+function renderSettings(settings) {
+  state.settings = settings;
+  $('#database-path-input').value = settings.database_path || '';
+  $('#immutable-fallback-input').checked = settings.immutable_fallback !== false;
+  $('#default-database-path').textContent = settings.default_database_path || '—';
+  $('#default-database-path').title = settings.default_database_path || '';
+  $('#database-path-mode').textContent = settings.using_default_path ? '默认路径' : '自定义路径';
+}
+
+function setSettingsMessage(message = '', type = '') {
+  const element = $('#database-settings-message');
+  element.textContent = message;
+  element.className = `source-settings-message ${type}`.trim();
+}
+
+function resetDataSourceState() {
+  state.requestToken += 1;
+  state.facetRequestToken += 1;
+  state.lastQuery = null;
+  state.page = 1;
+  state.pageCount = 0;
+  state.total = 0;
+  $('#query-form').reset();
+  $('#filter-umo').value = '';
+  $('#filter-conversation').value = '';
+  $('#filter-user').value = '';
+  $('#filter-persona').value = '__all__';
+  $('#filter-role').value = '';
+  $('#filter-status').value = '__all__';
+  $('#filter-kind').value = '';
+  $('#filter-platform').value = '';
+  $('#filter-message-type').value = '';
+  $('#filter-page-size').value = '50';
+  $('#records-list').innerHTML = '<div class="empty-state"><strong>数据源已切换</strong><p>打开查询页后将读取新数据库</p></div>';
+  $('#result-summary').textContent = '载入后将显示最新记录';
+  $('#pagination').classList.add('hidden');
+}
+
+async function loadDashboardData() {
+  const [overviewResponse, facetsResponse] = await Promise.all([
+    apiGet('overview'), apiGet('facets', collectQuery(1)),
+  ]);
+  renderOverview(unwrap(overviewResponse));
+  populateFacets(unwrap(facetsResponse));
+}
+
+async function saveDatabaseSettings(event) {
+  event.preventDefault();
+  const form = $('#database-settings-form');
+  const submit = $('#save-database-settings');
+  const payload = {
+    database_path: $('#database-path-input').value.trim(),
+    immutable_fallback: $('#immutable-fallback-input').checked,
+  };
+  form.classList.add('busy');
+  submit.disabled = true;
+  setSettingsMessage('正在校验数据库并保存…');
+  try {
+    const settings = unwrap(await apiPost('settings', payload));
+    renderSettings(settings);
+    resetDataSourceState();
+    await loadDashboardData();
+    setSettingsMessage('设置已保存，页面已切换到新的只读数据源。', 'success');
+    showToast('数据库路径已更新');
+  } catch (error) {
+    setSettingsMessage(error.message, 'error');
+    showToast(error.message, 'error');
+  } finally {
+    form.classList.remove('busy');
+    submit.disabled = false;
+  }
+}
+
+function restoreDefaultDatabasePath() {
+  if (!state.settings?.default_database_path) return;
+  $('#database-path-input').value = state.settings.default_database_path;
+  $('#database-settings-form').requestSubmit();
+}
+
+function option(value, label, selectedValue = '') {
+  return `<option value="${escapeHtml(value)}"${String(value) === String(selectedValue) ? ' selected' : ''}>${escapeHtml(label)}</option>`;
+}
+
+function facetOptions({ allValue, allLabel, items, current, valueOf, labelOf, missingLabel }) {
+  const available = new Set(items.map((item) => String(valueOf(item))));
+  const entries = [option(allValue, allLabel, current)];
+  if (String(current) !== String(allValue) && !available.has(String(current))) {
+    entries.push(option(current, `${missingLabel(current)} · 当前组合 0 条`, current));
+  }
+  entries.push(...items.map((item) => option(valueOf(item), labelOf(item), current)));
+  return entries.join('');
+}
+
+function populateFacets(data) {
+  state.facets = data;
+  const current = {
+    umo: $('#filter-umo').value,
+    conversation: $('#filter-conversation').value,
+    user: $('#filter-user').value,
+    persona: $('#filter-persona').value,
+    role: $('#filter-role').value,
+    status: $('#filter-status').value,
+    kind: $('#filter-kind').value,
+    platform: $('#filter-platform').value,
+    messageType: $('#filter-message-type').value,
+  };
+  $('#filter-umo').innerHTML = facetOptions({
+    allValue: '', allLabel: '全部 UMO', items: data.umos || [], current: current.umo,
+    valueOf: (item) => item.value,
+    labelOf: (item) => {
+      const suffix = item.message_type || item.platform_name || '';
+      return `${compactId(item.value, 50)} · ${formatNumber(item.count)}${suffix ? ` · ${suffix}` : ''}`;
+    },
+    missingLabel: (value) => compactId(value, 50),
+  });
+  $('#filter-conversation').innerHTML = facetOptions({
+    allValue: '', allLabel: '全部 CID', items: data.conversations || [], current: current.conversation,
+    valueOf: (item) => item.value,
+    labelOf: (item) => `${compactId(item.value, 34)} · ${formatNumber(item.count)}`,
+    missingLabel: (value) => compactId(value, 34),
+  });
+  $('#filter-user').innerHTML = facetOptions({
+    allValue: '', allLabel: '全部用户', items: data.users || [], current: current.user,
+    valueOf: (item) => item.value,
+    labelOf: (item) => `${item.nickname || '未命名'} · ${compactId(item.value, 24)} · ${formatNumber(item.count)}`,
+    missingLabel: (value) => compactId(value, 24),
+  });
+  $('#filter-persona').innerHTML = facetOptions({
+    allValue: '__all__', allLabel: '全部 Persona', items: data.personas || [], current: current.persona,
+    valueOf: (item) => item.value ? item.value : '__empty__',
+    labelOf: (item) => `${item.value || '未标记 Persona'} · ${formatNumber(item.count)}`,
+    missingLabel: (value) => value === '__empty__' ? '未标记 Persona' : value,
+  });
+  $('#filter-role').innerHTML = facetOptions({
+    allValue: '', allLabel: '全部 Role', items: data.roles || [], current: current.role,
+    valueOf: (item) => item.value,
+    labelOf: (item) => `${item.value} · ${formatNumber(item.count)}`,
+    missingLabel: (value) => value,
+  });
+  $('#filter-status').innerHTML = facetOptions({
+    allValue: '__all__', allLabel: '全部状态', items: data.statuses || [], current: current.status,
+    valueOf: (item) => item.value ? item.value : '__empty__',
+    labelOf: (item) => `${item.value || 'no_llm（空值）'} · ${formatNumber(item.count)}`,
+    missingLabel: (value) => value === '__empty__' ? 'no_llm（空值）' : value,
+  });
+  $('#filter-kind').innerHTML = facetOptions({
+    allValue: '', allLabel: '全部类型', items: data.kinds || [], current: current.kind,
+    valueOf: (item) => item.value,
+    labelOf: (item) => `${item.value} · ${formatNumber(item.count)}`,
+    missingLabel: (value) => value,
+  });
+  $('#filter-platform').innerHTML = facetOptions({
+    allValue: '', allLabel: '全部平台', items: data.platforms || [], current: current.platform,
+    valueOf: (item) => item.value,
+    labelOf: (item) => `${item.value} · ${formatNumber(item.count)}`,
+    missingLabel: (value) => value,
+  });
+  $('#filter-message-type').innerHTML = facetOptions({
+    allValue: '', allLabel: '全部消息类型', items: data.message_types || [], current: current.messageType,
+    valueOf: (item) => item.value,
+    labelOf: (item) => `${item.value} · ${formatNumber(item.count)}`,
+    missingLabel: (value) => value,
+  });
+}
+
+function compactId(value, max) {
+  const text = String(value || '');
+  if (text.length <= max) return text;
+  const side = Math.floor((max - 1) / 2);
+  return `${text.slice(0, side)}…${text.slice(-side)}`;
+}
+
+async function loadFacets() {
+  const token = ++state.facetRequestToken;
+  const params = collectQuery(1);
+  const data = unwrap(await apiGet('facets', params));
+  if (token !== state.facetRequestToken) return;
+  populateFacets(data);
+  setDatabaseState(data.database);
+}
+
+function collectQuery(page = state.page) {
+  return {
+    keyword: $('#filter-keyword').value.trim(),
+    umo: $('#filter-umo').value,
+    conversation_id: $('#filter-conversation').value,
+    user_id: $('#filter-user').value,
+    persona_id: $('#filter-persona').value,
+    role: $('#filter-role').value,
+    llm_status: $('#filter-status').value,
+    content_kind: $('#filter-kind').value,
+    platform_name: $('#filter-platform').value,
+    message_type: $('#filter-message-type').value,
+    since: $('#filter-since').value,
+    until: $('#filter-until').value,
+    paired_only: $('#filter-paired').checked,
+    page,
+    page_size: Number($('#filter-page-size').value),
+  };
+}
+
+async function runQuery(page = 1) {
+  const token = ++state.requestToken;
+  state.loading = true;
+  state.page = page;
+  const payload = collectQuery(page);
+  state.lastQuery = payload;
+  $('#records-list').innerHTML = '<div class="empty-state"><span class="loader"></span><strong>正在查询记录</strong><p>正在读取 ChatMemory 数据库</p></div>';
+  $('#pagination').classList.add('hidden');
+  try {
+    const data = unwrap(await apiPost('query', payload));
+    if (token !== state.requestToken) return;
+    state.page = data.page;
+    state.pageCount = data.page_count;
+    state.total = data.total;
+    renderRecords(data.items || [], payload.keyword);
+    renderPagination();
+    $('#result-summary').textContent = data.total
+      ? `共 ${formatNumber(data.total)} 条 · 第 ${formatNumber(data.page)} / ${formatNumber(data.page_count)} 页`
+      : '没有匹配当前条件的记录';
+    setDatabaseState(data.database);
+  } catch (error) {
+    if (token !== state.requestToken) return;
+    $('#records-list').innerHTML = `<div class="empty-state"><strong>查询失败</strong><p>${escapeHtml(error.message)}</p></div>`;
+    $('#result-summary').textContent = '查询失败';
+    setDatabaseState(null, error.message);
+  } finally {
+    if (token === state.requestToken) state.loading = false;
+  }
+}
+
+function renderRecords(items, keyword) {
+  if (!items.length) {
+    $('#records-list').innerHTML = '<div class="empty-state"><strong>没有匹配记录</strong><p>尝试减少筛选条件或扩大时间范围</p></div>';
+    return;
+  }
+  $('#records-list').innerHTML = items.map((record) => {
+    const assistant = record.role === 'assistant';
+    const sender = assistant ? 'Assistant' : (record.sender_nickname || record.user_id || 'User');
+    const status = record.llm_status || 'no_llm';
+    const kinds = Array.isArray(record.content_kind) ? record.content_kind : [];
+    const badges = [
+      `<span class="badge status">${escapeHtml(status)}</span>`,
+      ...kinds.map((kind) => `<span class="badge kind">${escapeHtml(kind)}</span>`),
+      record.persona_id ? `<span class="badge">persona:${escapeHtml(record.persona_id)}</span>` : '',
+      `<span class="badge" title="${escapeHtml(record.umo)}">${escapeHtml(compactId(record.umo, 44))}</span>`,
+    ].filter(Boolean).join('');
+    return `<article class="record-card ${assistant ? 'assistant' : 'user'}">
+      <div class="role-avatar">${assistant ? 'AI' : 'U'}</div>
+      <div class="record-main">
+        <div class="record-header"><span class="record-sender" title="${escapeHtml(sender)}">${escapeHtml(sender)}</span><span class="record-time">${escapeHtml(record.created_at || record.created_at_utc || '—')}</span></div>
+        <div class="record-content">${highlight(record.content || '(空消息)', keyword)}${record.content_truncated ? '\n… 列表预览已截断，打开详情查看完整内容' : ''}</div>
+        <div class="record-meta">${badges}</div>
+      </div>
+      <button class="record-detail-button" data-record-id="${record.record_id}">详情 #${record.record_id}</button>
+    </article>`;
+  }).join('');
+  document.querySelectorAll('[data-record-id]').forEach((button) => {
+    button.addEventListener('click', () => openDetail(button.dataset.recordId));
+  });
+}
+
+function renderPagination() {
+  const pagination = $('#pagination');
+  if (!state.pageCount) {
+    pagination.classList.add('hidden');
+    return;
+  }
+  pagination.classList.remove('hidden');
+  $('#page-label').textContent = `第 ${formatNumber(state.page)} / ${formatNumber(state.pageCount)} 页`;
+  $('#page-prev').disabled = state.page <= 1;
+  $('#page-next').disabled = state.page >= state.pageCount;
+}
+
+async function openDetail(id) {
+  const modal = $('#detail-modal');
+  modal.classList.remove('hidden');
+  $('#detail-content').innerHTML = '<div class="empty-state compact"><span class="loader"></span></div>';
+  try {
+    const data = unwrap(await apiGet('record', { id }));
+    renderDetail(data.record);
+    setDatabaseState(data.database);
+  } catch (error) {
+    $('#detail-content').innerHTML = `<div class="empty-state compact"><strong>详情加载失败</strong><p>${escapeHtml(error.message)}</p></div>`;
+  }
+}
+
+function renderDetail(record) {
+  $('#detail-title').textContent = `记录 #${record.record_id}`;
+  const omitted = new Set(['content', 'content_template', 'relation_data']);
+  const fields = Object.entries(record).filter(([key]) => !omitted.has(key));
+  const relation = record.relation_data ? JSON.stringify(record.relation_data, null, 2) : 'null';
+  $('#detail-content').innerHTML = `
+    <div class="detail-message">${escapeHtml(record.content || '(空消息)')}</div>
+    <section class="detail-section"><h3>字段</h3><div class="detail-grid">${fields.map(([key, value]) => `
+      <div class="detail-item"><div class="detail-key">${escapeHtml(key)}</div><div class="detail-value">${escapeHtml(Array.isArray(value) ? value.join(', ') : value ?? 'null')}</div></div>`).join('')}</div></section>
+    <section class="detail-section"><h3>原始 content_template</h3><pre class="detail-json">${escapeHtml(record.content_template || '')}</pre></section>
+    <section class="detail-section"><h3>relation_data</h3><pre class="detail-json">${escapeHtml(relation)}</pre></section>`;
+}
+
+function closeDetail() {
+  $('#detail-modal').classList.add('hidden');
+}
+
+function switchSection(target) {
+  document.querySelectorAll('.page-section').forEach((section) => section.classList.toggle('active', section.id === target));
+  document.querySelectorAll('.nav-button').forEach((button) => button.classList.toggle('active', button.dataset.target === target));
+  $('#page-title').textContent = target === 'query-section' ? '记录查询' : '数据概览';
+  if (target === 'query-section' && !state.lastQuery) runQuery(1);
+}
+
+function resetFilters() {
+  $('#query-form').reset();
+  $('#filter-persona').value = '__all__';
+  $('#filter-status').value = '__all__';
+  $('#filter-page-size').value = String(state.about?.default_page_size || 50);
+  loadFacets().then(() => runQuery(1)).catch((error) => showToast(error.message, 'error'));
+}
+
+async function copyQuery() {
+  const payload = state.lastQuery || collectQuery(1);
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+    showToast('查询条件已复制');
+  } catch (error) {
+    showToast('浏览器未允许复制', 'error');
+  }
+}
+
+function toggleTheme() {
+  const current = document.documentElement.getAttribute('data-theme') || 'light';
+  const next = current === 'dark' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  try { localStorage.setItem('astrbot-theme', next); } catch (error) { /* ignore */ }
+}
+
+function bindEvents() {
+  document.querySelectorAll('.nav-button').forEach((button) => button.addEventListener('click', () => switchSection(button.dataset.target)));
+  $('#query-form').addEventListener('submit', (event) => { event.preventDefault(); runQuery(1); });
+  $('#reset-filters').addEventListener('click', resetFilters);
+  $('#copy-query-button').addEventListener('click', copyQuery);
+  $('#page-prev').addEventListener('click', () => state.page > 1 && runQuery(state.page - 1));
+  $('#page-next').addEventListener('click', () => state.page < state.pageCount && runQuery(state.page + 1));
+  $('#detail-close').addEventListener('click', closeDetail);
+  $('#detail-modal').addEventListener('click', (event) => { if (event.target.id === 'detail-modal') closeDetail(); });
+  document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeDetail(); });
+  $('#theme-toggle').addEventListener('click', toggleTheme);
+  $('#reload-button').addEventListener('click', initialize);
+  $('#database-settings-form').addEventListener('submit', saveDatabaseSettings);
+  $('#restore-database-path').addEventListener('click', restoreDefaultDatabasePath);
+  FACET_SELECTORS.forEach((selector) => $(selector).addEventListener('change', async () => {
+    try { await loadFacets(); } catch (error) { showToast(error.message, 'error'); }
+  }));
+}
+
+async function initialize() {
+  try {
+    if (bridge && typeof bridge.ready === 'function') await bridge.ready();
+    const [aboutResponse, settingsResponse] = await Promise.all([
+      apiGet('about'), apiGet('settings'),
+    ]);
+    state.about = unwrap(aboutResponse);
+    renderSettings(unwrap(settingsResponse));
+    $('#version-label').textContent = `${state.about.name} · v${state.about.version}`;
+    $('#filter-page-size').value = String(state.about.default_page_size || 50);
+    setSettingsMessage('路径设置保存在 AstrBot 插件存储中。');
+    try {
+      await loadDashboardData();
+    } catch (error) {
+      setDatabaseState(null, error.message);
+      $('#metrics-grid').innerHTML = `<div class="empty-state" style="grid-column:1/-1"><strong>无法读取 ChatMemory</strong><p>${escapeHtml(error.message)}</p></div>`;
+      showToast(error.message, 'error');
+    }
+  } catch (error) {
+    setDatabaseState(null, error.message);
+    setSettingsMessage(`无法读取 UI 设置：${error.message}`, 'error');
+    showToast(error.message, 'error');
+  }
+}
+
+if (bridge && typeof bridge.onContext === 'function') {
+  bridge.onContext((context) => {
+    if (typeof context?.isDark === 'boolean') document.documentElement.setAttribute('data-theme', context.isDark ? 'dark' : 'light');
+  });
+}
+
+bindEvents();
+initialize();

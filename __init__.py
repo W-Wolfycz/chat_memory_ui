@@ -1,0 +1,2 @@
+"""ChatMemory UI companion plugin."""
+
