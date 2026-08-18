@@ -13,6 +13,11 @@ const state = {
   requestToken: 0,
   facetRequestToken: 0,
   lastQuery: null,
+  toolPage: 1,
+  toolPageCount: 0,
+  toolTotal: 0,
+  toolRequestToken: 0,
+  lastToolQuery: null,
 };
 
 const FACET_SELECTORS = [
@@ -163,20 +168,25 @@ const icons = {
   source: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="7" cy="6" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="17" cy="18" r="1"/></svg>',
   conversation: '<svg viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-5 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/></svg>',
   users: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M3 21v-2a6 6 0 0 1 12 0v2M16 4.5a4 4 0 0 1 0 7M17 15a6 6 0 0 1 4 5.7"/></svg>',
+  tools: '<svg viewBox="0 0 24 24"><path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7Z"/></svg>',
 };
 
 function renderOverview(data) {
   state.overview = data;
   const summary = data.summary || {};
+  const tools = data.tools || {};
+  const toolLabel = tools.present ? '工具调用' : '工具调用（无表）';
+  const toolValue = tools.present ? tools.total_calls : '—';
   $('#metrics-grid').innerHTML = [
     metricCard(icons.records, '', summary.total_records, '归档记录'),
     metricCard(icons.source, 'teal', summary.total_umos, 'UMO 来源'),
     metricCard(icons.conversation, '', summary.total_conversations, 'Conversation'),
     metricCard(icons.users, 'amber', summary.total_users, '独立用户'),
+    metricCard(icons.tools, '', toolValue, toolLabel),
   ].join('');
 
   renderActivity(data.daily || []);
-  renderDistribution(data.roles || {}, data.statuses || {});
+  renderDistribution(data.roles || {}, data.statuses || {}, tools.tool_names || {});
   renderDatabaseDetails(data.database || {});
   setDatabaseState(data.database);
 }
@@ -201,10 +211,11 @@ function renderActivity(daily) {
   }).join('');
 }
 
-function renderDistribution(roles, statuses) {
+function renderDistribution(roles, statuses, toolNames) {
   const groups = [
     { title: 'ROLE', values: roles, tone: '' },
     { title: 'LLM STATUS', values: statuses, tone: 'teal' },
+    { title: 'TOOLS', values: toolNames, tone: 'amber' },
   ];
   $('#distribution-content').innerHTML = groups.map((group) => {
     const entries = Object.entries(group.values).sort((a, b) => Number(b[1]) - Number(a[1]));
@@ -223,7 +234,7 @@ function renderDatabaseDetails(database) {
   $('#database-details').innerHTML = `
     <div><dt>路径</dt><dd title="${escapeHtml(database.path || '')}">${escapeHtml(database.path || '—')}</dd></div>
     <div><dt>读取模式</dt><dd>${escapeHtml(database.mode || '—')}</dd></div>
-    <div><dt>Schema</dt><dd>user_version=${escapeHtml(database.user_version ?? '—')}</dd></div>
+    <div><dt>Schema</dt><dd>user_version=${escapeHtml(database.user_version ?? '—')}${database.tool_table_present ? ' · 工具表已存在' : ' · 无工具表（旧库）'}</dd></div>
     <div><dt>Journal</dt><dd>${escapeHtml(database.journal_mode || '—')} · 主库 ${escapeHtml(formatBytes(database.main_size))} · WAL ${escapeHtml(formatBytes(database.wal_size))}</dd></div>`;
 }
 
@@ -245,11 +256,17 @@ function setSettingsMessage(message = '', type = '') {
 function resetDataSourceState() {
   state.requestToken += 1;
   state.facetRequestToken += 1;
+  state.toolRequestToken += 1;
   state.lastQuery = null;
+  state.lastToolQuery = null;
   state.page = 1;
   state.pageCount = 0;
   state.total = 0;
+  state.toolPage = 1;
+  state.toolPageCount = 0;
+  state.toolTotal = 0;
   $('#query-form').reset();
+  $('#tool-query-form').reset();
   $('#filter-umo').value = '';
   $('#filter-conversation').value = '';
   $('#filter-user').value = '';
@@ -260,9 +277,13 @@ function resetDataSourceState() {
   $('#filter-platform').value = '';
   $('#filter-message-type').value = '';
   $('#filter-page-size').value = '50';
+  $('#tool-filter-page-size').value = '50';
   $('#records-list').innerHTML = '<div class="empty-state"><strong>数据源已切换</strong><p>打开查询页后将读取新数据库</p></div>';
+  $('#tools-list').innerHTML = '<div class="empty-state"><strong>数据源已切换</strong><p>打开工具调用页后将读取新数据库</p></div>';
   $('#result-summary').textContent = '载入后将显示最新记录';
+  $('#tool-result-summary').textContent = '载入后将显示最近的工具调用';
   $('#pagination').classList.add('hidden');
+  $('#tool-pagination').classList.add('hidden');
 }
 
 async function loadDashboardData() {
@@ -389,6 +410,20 @@ function populateFacets(data) {
     valueOf: (item) => item.value,
     labelOf: (item) => `${item.value} · ${formatNumber(item.count)}`,
     missingLabel: (value) => value,
+  });
+
+  // 工具调用页复用主表的 UMO / CID 下拉（不参与级联，仅静态选项）
+  $('#tool-filter-umo').innerHTML = facetOptions({
+    allValue: '', allLabel: '全部 UMO', items: data.umos || [], current: $('#tool-filter-umo').value,
+    valueOf: (item) => item.value,
+    labelOf: (item) => `${compactId(item.value, 50)} · ${formatNumber(item.count)}`,
+    missingLabel: (value) => compactId(value, 50),
+  });
+  $('#tool-filter-conversation').innerHTML = facetOptions({
+    allValue: '', allLabel: '全部 CID', items: data.conversations || [], current: $('#tool-filter-conversation').value,
+    valueOf: (item) => item.value,
+    labelOf: (item) => `${compactId(item.value, 34)} · ${formatNumber(item.count)}`,
+    missingLabel: (value) => compactId(value, 34),
   });
 }
 
@@ -527,6 +562,88 @@ function renderDetail(record) {
     <section class="detail-section"><h3>relation_data</h3><pre class="detail-json">${escapeHtml(relation)}</pre></section>`;
 }
 
+function collectToolQuery(page = state.toolPage) {
+  return {
+    tool_name: $('#tool-filter-name').value.trim(),
+    umo: $('#tool-filter-umo').value,
+    conversation_id: $('#tool-filter-conversation').value,
+    turn_id: $('#tool-filter-turn').value.trim(),
+    since: $('#tool-filter-since').value,
+    until: $('#tool-filter-until').value,
+    page,
+    page_size: Number($('#tool-filter-page-size').value),
+  };
+}
+
+async function runToolQuery(page = 1) {
+  const token = ++state.toolRequestToken;
+  state.toolPage = page;
+  const payload = collectToolQuery(page);
+  state.lastToolQuery = payload;
+  $('#tools-list').innerHTML = '<div class="empty-state"><span class="loader"></span><strong>正在查询工具调用</strong><p>正在读取 chat_memory_tool_records</p></div>';
+  $('#tool-pagination').classList.add('hidden');
+  try {
+    const data = unwrap(await apiPost('tools', payload));
+    if (token !== state.toolRequestToken) return;
+    state.toolPage = data.page;
+    state.toolPageCount = data.page_count;
+    state.toolTotal = data.total;
+    renderToolRecords(data.items || []);
+    renderToolPagination();
+    $('#tool-result-summary').textContent = data.total
+      ? `共 ${formatNumber(data.total)} 条 · 第 ${formatNumber(data.page)} / ${formatNumber(data.page_count)} 页`
+      : '没有匹配当前条件的工具调用';
+    setDatabaseState(data.database);
+  } catch (error) {
+    if (token !== state.toolRequestToken) return;
+    $('#tools-list').innerHTML = `<div class="empty-state"><strong>查询失败</strong><p>${escapeHtml(error.message)}</p></div>`;
+    $('#tool-result-summary').textContent = '查询失败';
+    setDatabaseState(null, error.message);
+  }
+}
+
+function renderToolRecords(items) {
+  if (!items.length) {
+    $('#tools-list').innerHTML = '<div class="empty-state"><strong>没有匹配的工具调用</strong><p>尝试减少筛选条件或扩大时间范围；旧版数据库（schema &lt; v4）没有工具表</p></div>';
+    return;
+  }
+  $('#tools-list').innerHTML = items.map((record) => {
+    let argsPreview = '';
+    try {
+      argsPreview = JSON.stringify(JSON.parse(record.tool_args || '{}'));
+    } catch (error) {
+      argsPreview = record.tool_args || '';
+    }
+    return `<article class="tool-card">
+      <div class="tool-card-head">
+        <span class="badge tool-name">${escapeHtml(record.tool_name || '(empty)')}</span>
+        <span class="tool-card-time">${escapeHtml(record.created_at || record.created_at_utc || '—')} · #${record.call_index}</span>
+      </div>
+      <div class="tool-card-meta">turn <code>${escapeHtml(compactId(record.turn_id, 40))}</code> · <code title="${escapeHtml(record.umo)}">${escapeHtml(compactId(record.umo, 48))}</code></div>
+      <div class="tool-block"><div class="tool-block-title">参数</div><pre class="tool-json">${escapeHtml(argsPreview)}</pre></div>
+      <div class="tool-block"><div class="tool-block-title">返回</div><pre class="tool-json">${escapeHtml(record.tool_result || '(空)')}</pre></div>
+    </article>`;
+  }).join('');
+}
+
+function renderToolPagination() {
+  const pagination = $('#tool-pagination');
+  if (!state.toolPageCount) {
+    pagination.classList.add('hidden');
+    return;
+  }
+  pagination.classList.remove('hidden');
+  $('#tool-page-label').textContent = `第 ${formatNumber(state.toolPage)} / ${formatNumber(state.toolPageCount)} 页`;
+  $('#tool-page-prev').disabled = state.toolPage <= 1;
+  $('#tool-page-next').disabled = state.toolPage >= state.toolPageCount;
+}
+
+function resetToolFilters() {
+  $('#tool-query-form').reset();
+  $('#tool-filter-page-size').value = '50';
+  runToolQuery(1);
+}
+
 function closeDetail() {
   $('#detail-modal').classList.add('hidden');
 }
@@ -534,8 +651,13 @@ function closeDetail() {
 function switchSection(target) {
   document.querySelectorAll('.page-section').forEach((section) => section.classList.toggle('active', section.id === target));
   document.querySelectorAll('.nav-button').forEach((button) => button.classList.toggle('active', button.dataset.target === target));
-  $('#page-title').textContent = target === 'query-section' ? '记录查询' : '数据概览';
+  const titles = {
+    'query-section': '记录查询',
+    'tools-section': '工具调用',
+  };
+  $('#page-title').textContent = titles[target] || '数据概览';
   if (target === 'query-section' && !state.lastQuery) runQuery(1);
+  if (target === 'tools-section' && !state.lastToolQuery) runToolQuery(1);
 }
 
 function resetFilters() {
@@ -570,6 +692,10 @@ function bindEvents() {
   $('#copy-query-button').addEventListener('click', copyQuery);
   $('#page-prev').addEventListener('click', () => state.page > 1 && runQuery(state.page - 1));
   $('#page-next').addEventListener('click', () => state.page < state.pageCount && runQuery(state.page + 1));
+  $('#tool-query-form').addEventListener('submit', (event) => { event.preventDefault(); runToolQuery(1); });
+  $('#reset-tool-filters').addEventListener('click', resetToolFilters);
+  $('#tool-page-prev').addEventListener('click', () => state.toolPage > 1 && runToolQuery(state.toolPage - 1));
+  $('#tool-page-next').addEventListener('click', () => state.toolPage < state.toolPageCount && runToolQuery(state.toolPage + 1));
   $('#detail-close').addEventListener('click', closeDetail);
   $('#detail-modal').addEventListener('click', (event) => { if (event.target.id === 'detail-modal') closeDetail(); });
   document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeDetail(); });

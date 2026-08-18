@@ -62,6 +62,9 @@ class Repository:
     async def query(self, payload):
         return {"payload": payload}
 
+    async def tool_records(self, payload):
+        return {"tool_payload": payload}
+
     async def record(self, record_id):
         return {"record": {"record_id": int(record_id)}}
 
@@ -93,6 +96,7 @@ class WebApiTestCase(unittest.TestCase):
                 "/chat_memory_ui/facets",
                 "/chat_memory_ui/query",
                 "/chat_memory_ui/record",
+                "/chat_memory_ui/tools",
             },
         )
         self.assertTrue(all(set(route[2]) <= {"GET", "POST"} for route in context.routes))
@@ -106,6 +110,20 @@ class WebApiTestCase(unittest.TestCase):
         response = asyncio.run(controller.query_records())
         self.assertEqual(response[1], 400)
         self.assertFalse(response[0]["success"])
+
+    def test_tools_query_rejects_non_object_json_and_forwards(self):
+        module = load_module(body=[])
+        controller = module.ChatMemoryUiWebApi(Context(), Repository())
+        response = asyncio.run(controller.query_tools())
+        self.assertEqual(response[1], 400)
+        self.assertFalse(response[0]["success"])
+
+        module = load_module(body={"tool_name": "draw", "page": 2})
+        controller = module.ChatMemoryUiWebApi(Context(), Repository())
+        response = asyncio.run(controller.query_tools())
+        self.assertTrue(response["success"])
+        self.assertEqual(response["data"]["tool_payload"]["tool_name"], "draw")
+        self.assertEqual(response["data"]["tool_payload"]["page"], 2)
 
     def test_facets_and_record_forward_parameters(self):
         module = load_module(
@@ -152,7 +170,11 @@ class WebApiTestCase(unittest.TestCase):
 
         updated = asyncio.run(controller.update_settings())
         self.assertEqual(updates, [("D:/Memory/new.db", False)])
-        self.assertEqual(updated["data"]["database_path"], "D:\\Memory\\new.db")
+        # 平台无关：Windows 上 resolve 为 D:\Memory\new.db，Linux 上为 cwd 相对路径
+        self.assertEqual(
+            updated["data"]["database_path"],
+            str(Path("D:/Memory/new.db").resolve(strict=False)),
+        )
         self.assertFalse(updated["data"]["immutable_fallback"])
         self.assertFalse(updated["data"]["using_default_path"])
 

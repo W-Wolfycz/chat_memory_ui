@@ -4,7 +4,14 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
-## [Unreleased]
+## [1.1.0] - 2026-08-18
+
+### 新增
+
+- 支持 ChatMemory 1.2.2（schema v4）工具调用记录：新增"工具调用"查询页（工具名 / UMO /
+  CID / turn_id / 时间筛选，参数与返回文本展示）与只读 API `POST /chat_memory_ui/tools`；
+  数据概览增加工具调用指标与工具名分布，旧版数据库自动降级为空。
+- 更新插件 logo。
 
 ## [1.0.0] - 2026-08-13
 

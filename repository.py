@@ -1,8 +1,11 @@
-"""Read-only SQLite access for ChatMemory schema v3.
+"""Read-only SQLite access for ChatMemory schema v4.
 
 The repository intentionally does not import ChatMemory internals. AstrBot does not
 guarantee cross-plugin module imports, and a UI query plugin should remain usable
 while the writer plugin is temporarily disabled.
+
+Schema v4 adds the ``chat_memory_tool_records`` table for LLM tool calls; it is
+optional at read time so databases migrated from v3 and earlier remain readable.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 
 TABLE_NAME = "chat_memory_records"
+TOOL_TABLE_NAME = "chat_memory_tool_records"
 REQUIRED_COLUMNS = {
     "id",
     "umo",
@@ -100,6 +104,7 @@ class DatabaseAccessInfo:
     wal_size: int
     shm_present: bool
     modified_at: str
+    tool_table_present: bool
 
 
 class ChatMemoryRepository:
@@ -143,6 +148,10 @@ class ChatMemoryRepository:
         if normalized_id <= 0:
             raise ValueError("记录 ID 必须大于 0")
         return await asyncio.to_thread(self._run_read, self._record_query, normalized_id)
+
+    async def tool_records(self, payload: dict[str, Any]) -> dict[str, Any]:
+        normalized = self._normalize_tool_filters(payload)
+        return await asyncio.to_thread(self._run_read, self._tool_records_query, normalized)
 
     def _run_read(self, operation: Callable[..., T], *args: Any) -> T:
         if not self.db_path.is_file():
@@ -218,6 +227,14 @@ class ChatMemoryRepository:
             journal_mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0])
         except sqlite3.DatabaseError:
             journal_mode = "unknown"
+        tool_table_present = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = ?",
+                (TOOL_TABLE_NAME,),
+            ).fetchone()
+            is not None
+        )
         return DatabaseAccessInfo(
             path=str(self.db_path),
             mode="main_snapshot" if immutable else "wal_aware",
@@ -231,6 +248,7 @@ class ChatMemoryRepository:
             modified_at=datetime.fromtimestamp(
                 main_stat.st_mtime, tz=dt_timezone.utc
             ).isoformat(),
+            tool_table_present=tool_table_present,
         )
 
     def _health_query(self, connection: sqlite3.Connection) -> dict[str, Any]:
@@ -292,6 +310,7 @@ class ChatMemoryRepository:
             ORDER BY day ASC
             """
         ).fetchall()
+        tools = self._tools_overview(connection)
         return {
             "summary": {
                 "total_records": int(summary["total_records"] or 0),
@@ -309,7 +328,35 @@ class ChatMemoryRepository:
                 {"day": str(row["day"]), "count": int(row["amount"])}
                 for row in daily_rows
             ],
+            "tools": tools,
         }
+
+    @staticmethod
+    def _tools_overview(connection: sqlite3.Connection) -> dict[str, Any]:
+        present = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = ?",
+                (TOOL_TABLE_NAME,),
+            ).fetchone()
+            is not None
+        )
+        if not present:
+            return {"present": False, "total_calls": 0, "tool_names": {}}
+        total = int(
+            connection.execute(
+                f"SELECT COUNT(*) FROM {TOOL_TABLE_NAME}"
+            ).fetchone()[0]
+            or 0
+        )
+        names = _count_map(
+            connection.execute(
+                f"SELECT tool_name AS value, COUNT(*) AS amount "
+                f"FROM {TOOL_TABLE_NAME} GROUP BY tool_name ORDER BY amount DESC"
+            ),
+            empty_label="(empty)",
+        )
+        return {"present": True, "total_calls": total, "tool_names": names}
 
     def _facets_query(
         self, connection: sqlite3.Connection, filters: dict[str, Any]
@@ -585,6 +632,120 @@ class ChatMemoryRepository:
         if row is None:
             raise ValueError(f"记录 #{record_id} 不存在")
         return {"record": self._serialize_record(row, preview_limit=200_000)}
+
+    def _tool_records_query(
+        self, connection: sqlite3.Connection, filters: dict[str, Any]
+    ) -> dict[str, Any]:
+        present = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = ?",
+                (TOOL_TABLE_NAME,),
+            ).fetchone()
+            is not None
+        )
+        if not present:
+            return {
+                "items": [],
+                "total": 0,
+                "page": filters["page"],
+                "page_size": filters["page_size"],
+                "page_count": 0,
+                "filters": filters,
+            }
+        conditions: list[str] = []
+        params: dict[str, Any] = {}
+        for key, column in (
+            ("umo", "umo"),
+            ("conversation_id", "conversation_id"),
+            ("turn_id", "turn_id"),
+        ):
+            value = filters.get(key)
+            if value:
+                conditions.append(f"{column} = :{key}")
+                params[key] = value
+        if filters.get("tool_name"):
+            conditions.append("tool_name LIKE :tool_name ESCAPE '\\'")
+            params["tool_name"] = f"%{_escape_like(filters['tool_name'])}%"
+        if filters.get("since"):
+            conditions.append("created_at >= :since")
+            params["since"] = filters["since"]
+        if filters.get("until"):
+            conditions.append("created_at <= :until")
+            params["until"] = filters["until"]
+        where = " AND ".join(conditions) if conditions else "1 = 1"
+        total = int(
+            connection.execute(
+                f"SELECT COUNT(*) FROM {TOOL_TABLE_NAME} WHERE {where}",
+                params,
+            ).fetchone()[0]
+        )
+        page = filters["page"]
+        page_size = filters["page_size"]
+        offset = (page - 1) * page_size
+        rows = connection.execute(
+            f"""
+            SELECT * FROM {TOOL_TABLE_NAME}
+            WHERE {where}
+            ORDER BY created_at DESC, id DESC
+            LIMIT :page_size OFFSET :offset
+            """,
+            {**params, "page_size": page_size, "offset": offset},
+        ).fetchall()
+        return {
+            "items": [self._serialize_tool_record(row) for row in rows],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "page_count": (total + page_size - 1) // page_size if total else 0,
+            "filters": filters,
+        }
+
+    def _serialize_tool_record(self, row: sqlite3.Row) -> dict[str, Any]:
+        created_at_utc, created_at_local = self._time_pair(row["created_at"])
+        return {
+            "tool_id": int(row["id"]),
+            "umo": str(row["umo"]),
+            "conversation_id": str(row["conversation_id"]),
+            "turn_id": str(row["turn_id"] or ""),
+            "call_index": int(row["call_index"]),
+            "tool_name": str(row["tool_name"] or ""),
+            "tool_args": str(row["tool_args"] or ""),
+            "tool_result": str(row["tool_result"] or ""),
+            "created_at": created_at_local,
+            "created_at_utc": created_at_utc,
+        }
+
+    def _normalize_tool_filters(self, raw: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise ValueError("查询参数必须是对象")
+        normalized: dict[str, Any] = {}
+        for key, limit in (
+            ("umo", 1024),
+            ("conversation_id", 256),
+            ("turn_id", 256),
+        ):
+            value = str(raw.get(key, "") or "").strip()
+            if len(value) > limit:
+                raise ValueError(f"{key} 过长")
+            normalized[key] = value
+        tool_name = str(raw.get("tool_name", "") or "").strip()
+        if len(tool_name) > 200:
+            raise ValueError("工具名不能超过 200 个字符")
+        normalized["tool_name"] = tool_name
+        normalized["since"] = self._normalize_local_datetime(raw.get("since"), "起始时间")
+        normalized["until"] = self._normalize_local_datetime(raw.get("until"), "结束时间")
+        if normalized["since"] and normalized["until"]:
+            if normalized["since"] > normalized["until"]:
+                raise ValueError("起始时间不能晚于结束时间")
+        normalized["page"] = _bounded_int(raw.get("page", 1), 1, 1_000_000, 1)
+        normalized["page_size"] = _bounded_int(
+            raw.get("page_size", self.default_page_size),
+            1,
+            self.max_page_size,
+            self.default_page_size,
+        )
+        return normalized
 
     def _where_clause(
         self, filters: dict[str, Any], *, alias: str

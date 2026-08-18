@@ -38,6 +38,10 @@
           <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
           记录查询
         </button>
+        <button class="nav-button" data-target="tools-section">
+          <svg viewBox="0 0 24 24"><path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7Z"/></svg>
+          工具调用
+        </button>
       </nav>
 
       <div class="sidebar-status">
@@ -218,6 +222,57 @@
             <button id="page-prev">上一页</button>
             <div id="page-label">第 1 页</div>
             <button id="page-next">下一页</button>
+          </nav>
+        </section>
+
+        <section id="tools-section" class="page-section">
+          <article class="panel filter-panel">
+            <div class="filter-heading">
+              <div>
+                <h2>工具调用筛选</h2>
+                <p>ChatMemory schema v4 起记录的 LLM 工具调用（chat_memory_tool_records）</p>
+              </div>
+              <button class="text-button" id="reset-tool-filters">清空条件</button>
+            </div>
+
+            <form id="tool-query-form">
+              <div class="search-row">
+                <label class="search-field">
+                  <svg viewBox="0 0 24 24"><path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7Z"/></svg>
+                  <input id="tool-filter-name" type="search" maxlength="200" placeholder="按工具名模糊搜索（如 draw）">
+                </label>
+                <button class="primary-button" type="submit">
+                  <span>查询工具调用</span>
+                  <svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>
+                </button>
+              </div>
+
+              <div class="filters-grid">
+                <label class="field"><span>会话来源 UMO</span><select id="tool-filter-umo"><option value="">全部 UMO</option></select></label>
+                <label class="field"><span>Conversation ID</span><select id="tool-filter-conversation"><option value="">全部 CID</option></select></label>
+                <label class="field"><span>轮次 turn_id</span><input id="tool-filter-turn" type="text" maxlength="256" placeholder="精确匹配 turn_id"></label>
+                <label class="field"><span>起始时间</span><input id="tool-filter-since" type="datetime-local"></label>
+                <label class="field"><span>结束时间</span><input id="tool-filter-until" type="datetime-local"></label>
+                <label class="field"><span>每页数量</span><select id="tool-filter-page-size"><option value="20">20</option><option value="50" selected>50</option><option value="100">100</option><option value="200">200</option></select></label>
+              </div>
+            </form>
+          </article>
+
+          <div class="results-heading">
+            <div>
+              <h2>工具调用结果</h2>
+              <p id="tool-result-summary">载入后将显示最近的工具调用</p>
+            </div>
+          </div>
+
+          <div class="records-list" id="tools-list">
+            <div class="empty-state"><span class="loader"></span><strong>正在载入工具调用</strong><p>旧版数据库（schema &lt; v4）没有工具表</p></div>
+          </div>
+
+          <nav class="pagination hidden" id="tool-pagination" aria-label="工具调用分页">
+            <button id="tool-page-prev">上一页</button>
+            <div id="tool-page-label">第 1 页</div>
+            <button id="tool-page-next">下一页</button>
           </nav>
         </section>
       </main>

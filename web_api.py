@@ -38,7 +38,7 @@ class ChatMemoryUiWebApi:
             {
                 "name": PLUGIN_NAME,
                 "display_name": "ChatMemory 查询台",
-                "version": "1.0.0",
+                "version": "1.1.0",
                 "read_only": True,
                 "default_page_size": self.repository.default_page_size,
                 "max_page_size": self.repository.max_page_size,
@@ -95,6 +95,12 @@ class ChatMemoryUiWebApi:
             return _error("请求体必须是 JSON 对象", 400)
         return await self._call(self.repository.query, payload)
 
+    async def query_tools(self):
+        payload = await _json_body()
+        if payload is None:
+            return _error("请求体必须是 JSON 对象", 400)
+        return await self._call(self.repository.tool_records, payload)
+
     async def record_detail(self):
         raw_id = request.args.get("id", "")
         return await self._call(self.repository.record, raw_id)
@@ -148,6 +154,7 @@ class ChatMemoryUiWebApi:
             ("facets", self.facets, ["GET"], "ChatMemory query facets"),
             ("query", self.query_records, ["POST"], "Query ChatMemory records"),
             ("record", self.record_detail, ["GET"], "ChatMemory record detail"),
+            ("tools", self.query_tools, ["POST"], "Query ChatMemory tool calls"),
         )
         for path, handler, methods, description in endpoints:
             self.context.register_web_api(

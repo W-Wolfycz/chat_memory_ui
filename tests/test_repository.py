@@ -44,10 +44,25 @@ CREATE TABLE chat_memory_records (
 """
 
 
-def make_database(path: Path) -> None:
+TOOL_SCHEMA = """
+CREATE TABLE chat_memory_tool_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    umo TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    call_index INTEGER NOT NULL,
+    tool_name TEXT NOT NULL,
+    tool_args TEXT NOT NULL DEFAULT '',
+    tool_result TEXT NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""
+
+
+def make_database(path: Path, include_tools: bool = True) -> None:
     connection = sqlite3.connect(path)
     connection.execute(SCHEMA)
-    connection.execute("PRAGMA user_version = 3")
+    connection.execute(f"PRAGMA user_version = {4 if include_tools else 3}")
     rows = [
         (
             "bot:FriendMessage:u1", "cid-a", "u1", "user",
@@ -87,6 +102,30 @@ def make_database(path: Path) -> None:
         """,
         rows,
     )
+    if include_tools:
+        connection.execute(TOOL_SCHEMA)
+        connection.executemany(
+            """
+            INSERT INTO chat_memory_tool_records (
+                umo, conversation_id, turn_id, call_index, tool_name,
+                tool_args, tool_result, created_at
+            ) VALUES (?,?,?,?,?,?,?,?)
+            """,
+            [
+                (
+                    "bot:FriendMessage:u1", "cid-a", "turn-a", 1, "draw",
+                    '{"prompt": "猫"}', "任务 x 已创建", "2026-08-10 01:00:02",
+                ),
+                (
+                    "bot:FriendMessage:u1", "cid-a", "turn-a", 2, "query",
+                    "{}", "运行中：任务 x", "2026-08-10 01:00:04",
+                ),
+                (
+                    "bot:GroupMessage:g1", "cid-b", "turn-b", 1, "draw",
+                    '{"prompt": "狗"}', "第二任务已创建", "2026-08-11 02:00:02",
+                ),
+            ],
+        )
     connection.commit()
     connection.close()
 
@@ -109,12 +148,59 @@ class RepositoryTestCase(unittest.TestCase):
         self.assertEqual(overview["summary"]["total_records"], 4)
         self.assertEqual(overview["summary"]["total_conversations"], 2)
         self.assertEqual(overview["summary"]["total_users"], 2)
-        self.assertEqual(overview["database"]["user_version"], 3)
+        self.assertEqual(overview["database"]["user_version"], 4)
         self.assertEqual(overview["database"]["mode"], "wal_aware")
+        self.assertTrue(overview["database"]["tool_table_present"])
+        self.assertTrue(overview["tools"]["present"])
+        self.assertEqual(overview["tools"]["total_calls"], 3)
+        self.assertEqual(overview["tools"]["tool_names"]["draw"], 2)
 
         health = asyncio.run(self.repository.health())
         self.assertTrue(health["healthy"])
         self.assertEqual(health["total_records"], 4)
+
+    def test_tool_records_query_and_filters(self):
+        result = asyncio.run(
+            self.repository.tool_records(
+                {"tool_name": "draw", "page": 1, "page_size": 20}
+            )
+        )
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(
+            {item["tool_name"] for item in result["items"]}, {"draw"}
+        )
+        first = result["items"][0]
+        self.assertEqual(first["tool_args"], '{"prompt": "狗"}')
+        self.assertEqual(first["created_at"], "2026-08-11 10:00:02")
+
+        by_turn = asyncio.run(
+            self.repository.tool_records(
+                {"turn_id": "turn-a", "page_size": 50}
+            )
+        )
+        self.assertEqual([item["call_index"] for item in by_turn["items"]], [2, 1])
+
+        scoped = asyncio.run(
+            self.repository.tool_records(
+                {"umo": "bot:GroupMessage:g1", "conversation_id": "cid-b",
+                 "page_size": 50}
+            )
+        )
+        self.assertEqual(scoped["total"], 1)
+
+    def test_tool_records_degrade_without_tool_table(self):
+        legacy_path = Path(self.temp_dir.name) / "legacy.db"
+        make_database(legacy_path, include_tools=False)
+        legacy_repo = ChatMemoryRepository(
+            legacy_path,
+            timezone=timezone(timedelta(hours=8), name="Asia/Shanghai"),
+        )
+        overview = asyncio.run(legacy_repo.overview())
+        self.assertFalse(overview["tools"]["present"])
+        self.assertFalse(overview["database"]["tool_table_present"])
+        result = asyncio.run(legacy_repo.tool_records({"page_size": 20}))
+        self.assertEqual(result["total"], 0)
+        self.assertEqual(result["items"], [])
 
     def test_query_filters_and_renders_relations(self):
         result = asyncio.run(
