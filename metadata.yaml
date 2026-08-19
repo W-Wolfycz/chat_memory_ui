@@ -4,5 +4,6 @@ short_desc: 为 ChatMemory 提供只读检索、筛选与记录详情页面。
 desc: ChatMemory 的专用只读 Plugin Page，支持全文检索、会话与用户筛选、状态和内容类型筛选、分页、统计概览及数据库健康诊断。
 version: 1.1.0
 author: Wolfycz
+repo: "https://github.com/W-Wolfycz/chat_memory_ui"
 astrbot_version: ">=4.24.2,<5"
 tags: ["ChatMemory", "对话记录", "查询", "WebUI"]
