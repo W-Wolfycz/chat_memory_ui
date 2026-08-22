@@ -308,6 +308,210 @@ class RepositoryTestCase(unittest.TestCase):
                 )
             )
 
+    def test_reply_view_turn_and_snapshot(self):
+        path = Path(self.temp_dir.name) / "reply.db"
+        make_database(path)
+        connection = sqlite3.connect(path)
+        connection.execute(
+            """
+            INSERT INTO chat_memory_records (
+                umo, conversation_id, user_id, role, content, llm_status,
+                content_kind, platform_id, created_at, turn_id, sender_nickname,
+                send_status
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "bot:FriendMessage:u1", "cid-reply", "u2", "user", "被引用的那句话",
+                "", '["text"]', "bot", "2026-08-13 05:00:00", "turn-target", "目标昵称", "",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO chat_memory_records (
+                umo, conversation_id, user_id, role, content, llm_status,
+                content_kind, platform_id, created_at, turn_id, relation_data,
+                send_status
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "bot:FriendMessage:u1", "cid-reply", "u1", "user", "我同意",
+                "", '["text"]', "bot", "2026-08-13 05:01:00", "turn-reply",
+                json.dumps({"v": 1, "mentions": [], "reply": {
+                    "resolution": "turn", "target_turn_id": "turn-target",
+                    "target_role": "user"}}, ensure_ascii=False),
+                "",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO chat_memory_records (
+                umo, conversation_id, user_id, role, content, llm_status,
+                content_kind, platform_id, created_at, turn_id, relation_data,
+                send_status
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "bot:FriendMessage:u1", "cid-reply", "u1", "user", "快照回复",
+                "", '["text"]', "bot", "2026-08-13 05:02:00", "turn-snap",
+                json.dumps({"v": 1, "mentions": [], "reply": {
+                    "resolution": "snapshot", "target_nickname": "快照昵称",
+                    "fallback_text": "快照原文"}}, ensure_ascii=False),
+                "",
+            ),
+        )
+        connection.commit()
+        connection.close()
+
+        repo = ChatMemoryRepository(
+            path, timezone=timezone(timedelta(hours=8), name="Asia/Shanghai")
+        )
+        result = asyncio.run(
+            repo.query({"umo": "bot:FriendMessage:u1", "page_size": 50})
+        )
+        by_turn = {item["turn_id"]: item for item in result["items"]}
+        turn_view = by_turn["turn-reply"]["reply_view"]
+        self.assertEqual(turn_view["resolution"], "turn")
+        self.assertEqual(turn_view["target"], "目标昵称")
+        self.assertEqual(turn_view["text"], "被引用的那句话")
+        snap_view = by_turn["turn-snap"]["reply_view"]
+        self.assertEqual(snap_view["resolution"], "snapshot")
+        self.assertEqual(snap_view["target"], "快照昵称")
+        self.assertEqual(snap_view["text"], "快照原文")
+        # 无 relation 的记录 reply_view 为 None
+        self.assertIsNone(by_turn["turn-a"]["reply_view"])
+
+        # 详情接口同样返回 reply_view(单条目标查询)
+        detail = asyncio.run(repo.record(result["items"][0]["record_id"]))
+        self.assertIn("reply_view", detail["record"])
+
+    def test_media_view_and_archive_join(self):
+        path = Path(self.temp_dir.name) / "media.db"
+        make_database(path)
+        connection = sqlite3.connect(path)
+        connection.execute(
+            "CREATE TABLE chat_memory_media_archive ("
+            "media_id TEXT PRIMARY KEY, umo TEXT NOT NULL, "
+            "conversation_id TEXT NOT NULL, turn_id TEXT NOT NULL, "
+            "kind TEXT NOT NULL, file_name TEXT NOT NULL, ext TEXT NOT NULL, "
+            "mime_type TEXT, size_bytes INTEGER NOT NULL, created_at DATETIME NOT NULL)"
+        )
+        media_id = "ab" * 16
+        connection.execute(
+            "INSERT INTO chat_memory_media_archive VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                media_id, "bot:GroupMessage:g1", "cid-b", "turn-b", "image",
+                f"{media_id}.jpg", "jpg", "image/jpeg", 12345, "2026-08-11 02:00:00",
+            ),
+        )
+        relation = json.dumps({
+            "v": 1, "mentions": [],
+            "media": [
+                {"kind": "image", "id": media_id},
+                {"kind": "file", "id": "cd" * 16, "name": "课程表.pdf"},
+                {"kind": "poke", "id": "10001", "type": "666"},
+                {"kind": "emoji", "id": "123"},
+            ],
+        }, ensure_ascii=False)
+        connection.execute(
+            "UPDATE chat_memory_records SET relation_data = ? WHERE turn_id = ?",
+            (relation, "turn-b"),
+        )
+        connection.commit()
+        connection.close()
+
+        repo = ChatMemoryRepository(
+            path, timezone=timezone(timedelta(hours=8), name="Asia/Shanghai")
+        )
+        result = asyncio.run(
+            repo.query({"umo": "bot:GroupMessage:g1", "page_size": 50})
+        )
+        by_turn = {item["turn_id"]: item for item in result["items"]}
+        view = by_turn["turn-b"]["media_view"]
+        self.assertEqual([item["kind"] for item in view],
+                         ["image", "file", "poke", "emoji"])
+        image = view[0]
+        self.assertTrue(image["archived"])
+        self.assertEqual(image["media_id"], media_id)
+        self.assertEqual(image["mime"], "image/jpeg")
+        self.assertEqual(image["size"], 12345)
+        # 未归档文件：archived=False，但 name 保留
+        file_item = view[1]
+        self.assertFalse(file_item["archived"])
+        self.assertEqual(file_item["name"], "课程表.pdf")
+        # poke 标签映射；未知类型显示原始编号
+        self.assertEqual(view[2]["poke_label"], "比心")
+        self.assertEqual(view[2]["id"], "10001")
+        # media_file 单查：命中与未命中
+        row = asyncio.run(repo.media_file(media_id))
+        self.assertEqual(row["kind"], "image")
+        with self.assertRaises(ValueError):
+            asyncio.run(repo.media_file("ff" * 16))
+
+    def test_media_overview_presence(self):
+        path = Path(self.temp_dir.name) / "media_ov.db"
+        make_database(path)
+        repo = ChatMemoryRepository(
+            path, timezone=timezone(timedelta(hours=8), name="Asia/Shanghai")
+        )
+        overview = asyncio.run(repo.overview())
+        self.assertFalse(overview["media"]["present"])
+        connection = sqlite3.connect(path)
+        connection.execute(
+            "CREATE TABLE chat_memory_media_archive ("
+            "media_id TEXT PRIMARY KEY, umo TEXT NOT NULL, "
+            "conversation_id TEXT NOT NULL, turn_id TEXT NOT NULL, "
+            "kind TEXT NOT NULL, file_name TEXT NOT NULL, ext TEXT NOT NULL, "
+            "mime_type TEXT, size_bytes INTEGER NOT NULL, created_at DATETIME NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO chat_memory_media_archive VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("ab" * 16, "umo_demo", "cid_demo", "turn_demo", "voice",
+             "ab" * 16 + ".amr", "amr", "audio/amr", 2048, "2026-08-11 02:00:00"),
+        )
+        connection.commit()
+        connection.close()
+        overview = asyncio.run(repo.overview())
+        self.assertTrue(overview["media"]["present"])
+        self.assertEqual(overview["media"]["total_files"], 1)
+        self.assertEqual(overview["media"]["total_bytes"], 2048)
+
+    def test_pure_media_english_placeholder_localized(self):
+        """纯媒体英文占位本地化：media 非空才翻，用户真输入 '[image]' 不翻。"""
+        path = Path(self.temp_dir.name) / "localize.db"
+        make_database(path)
+        connection = sqlite3.connect(path)
+        rows = [
+            # 纯媒体（media 非空）：占位应本地化为 ⟦图片⟧
+            ("bot:FriendMessage:u1", "cid-loc", "u1", "user", "[image]",
+             '["image"]', "turn-pure",
+             json.dumps({"v": 1, "mentions": [], "media": [
+                 {"kind": "image", "id": "ab" * 16}]}, ensure_ascii=False)),
+            # 用户真的输入 "[image]"（media 空）：保持原样
+            ("bot:FriendMessage:u1", "cid-loc", "u1", "user", "[image]",
+             '["text"]', "turn-typed",
+             json.dumps({"v": 1, "mentions": [], "media": []}, ensure_ascii=False)),
+            # 无 relation 的旧记录：历史纯媒体占位同样本地化
+            ("bot:FriendMessage:u1", "cid-loc", "u1", "user", "[image]",
+             '["image"]', "turn-legacy", None),
+        ]
+        for row in rows:
+            connection.execute(
+                "INSERT INTO chat_memory_records (umo, conversation_id, user_id, "
+                "role, content, content_kind, turn_id, relation_data) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                row,
+            )
+        connection.commit()
+        connection.close()
+        repo = ChatMemoryRepository(
+            path, timezone=timezone(timedelta(hours=8), name="Asia/Shanghai")
+        )
+        result = asyncio.run(repo.query({"page_size": 50}))
+        by_turn = {item["turn_id"]: item["content"] for item in result["items"]}
+        self.assertEqual(by_turn["turn-pure"], "⟦图片⟧")
+        self.assertEqual(by_turn["turn-typed"], "[image]")
+        self.assertEqual(by_turn["turn-legacy"], "⟦图片⟧")
+
 
 if __name__ == "__main__":
     unittest.main()

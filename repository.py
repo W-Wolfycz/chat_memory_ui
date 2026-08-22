@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 TABLE_NAME = "chat_memory_records"
 TOOL_TABLE_NAME = "chat_memory_tool_records"
+MEDIA_ARCHIVE_TABLE_NAME = "chat_memory_media_archive"
 REQUIRED_COLUMNS = {
     "id",
     "umo",
@@ -43,13 +44,41 @@ VALID_KINDS = {
     "video",
     "voice",
     "file",
+    # face 已更名为 emoji(1.2.5 数据迁移);保留 face 以兼容未迁移的旧库
     "face",
+    "emoji",
     "forward",
     "system_event",
+    "poke",
 }
 AT_TOKEN_RE = re.compile(r"⟦CM_AT:(\d+)⟧")
 AT_TOKEN_LITERAL = "⟦CM_AT:"
 AT_TOKEN_ESCAPED = "⟦CM_LITERAL_AT:"
+# 媒体/动作位置 token(relation v1 新增 media 数组),UI 渲染为可读占位
+_MEDIA_PREFIXES = ("IMAGE", "VIDEO", "VOICE", "FILE", "EMOJI", "FORWARD", "POKE")
+MEDIA_TOKEN_RE = re.compile(
+    r"⟦CM_(?:IMAGE|VIDEO|VOICE|FILE|EMOJI|FORWARD|POKE):(\d+)⟧"
+)
+# 展示占位符用 ⟦⟧：[] 可能是用户原文（如真的输入"[图片]"），⟦⟧ 用户几乎不会打
+MEDIA_KIND_LABELS = {
+    "image": "⟦图片⟧",
+    "video": "⟦视频⟧",
+    "voice": "⟦语音⟧",
+    "file": "⟦文件⟧",
+    "emoji": "⟦表情⟧",
+    "forward": "⟦转发消息⟧",
+    "poke": "⟦戳一戳⟧",
+}
+# 戳一戳类型编号 → 标签（只映射社区确认的四个，未知显示原始编号）
+POKE_TYPE_LABELS = {
+    "126": "点赞",
+    "666": "比心",
+    "2011": "抱抱",
+    "2009": "亲亲",
+}
+# 参与归档的 kind：media 条目 id 为 32 位 hex 归档 id；其余 kind 的 id 语义不同
+_ARCHIVE_KIND_SET = {"image", "video", "voice", "file"}
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 
 _PAIRED_CTE = f"""
 WITH paired(user_record_id, assistant_record_id) AS (
@@ -105,6 +134,7 @@ class DatabaseAccessInfo:
     shm_present: bool
     modified_at: str
     tool_table_present: bool
+    media_table_present: bool
 
 
 class ChatMemoryRepository:
@@ -235,6 +265,14 @@ class ChatMemoryRepository:
             ).fetchone()
             is not None
         )
+        media_table_present = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = ?",
+                (MEDIA_ARCHIVE_TABLE_NAME,),
+            ).fetchone()
+            is not None
+        )
         return DatabaseAccessInfo(
             path=str(self.db_path),
             mode="main_snapshot" if immutable else "wal_aware",
@@ -249,6 +287,7 @@ class ChatMemoryRepository:
                 main_stat.st_mtime, tz=dt_timezone.utc
             ).isoformat(),
             tool_table_present=tool_table_present,
+            media_table_present=media_table_present,
         )
 
     def _health_query(self, connection: sqlite3.Connection) -> dict[str, Any]:
@@ -311,6 +350,7 @@ class ChatMemoryRepository:
             """
         ).fetchall()
         tools = self._tools_overview(connection)
+        media = self._media_overview(connection)
         return {
             "summary": {
                 "total_records": int(summary["total_records"] or 0),
@@ -329,6 +369,30 @@ class ChatMemoryRepository:
                 for row in daily_rows
             ],
             "tools": tools,
+            "media": media,
+        }
+
+    @staticmethod
+    def _media_overview(connection: sqlite3.Connection) -> dict[str, Any]:
+        present = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = ?",
+                (MEDIA_ARCHIVE_TABLE_NAME,),
+            ).fetchone()
+            is not None
+        )
+        if not present:
+            return {"present": False, "total_files": 0, "total_bytes": 0}
+        row = connection.execute(
+            f"SELECT COUNT(*) AS total_files, "
+            f"COALESCE(SUM(size_bytes), 0) AS total_bytes "
+            f"FROM {MEDIA_ARCHIVE_TABLE_NAME}"
+        ).fetchone()
+        return {
+            "present": True,
+            "total_files": int(row["total_files"] or 0),
+            "total_bytes": int(row["total_bytes"] or 0),
         }
 
     @staticmethod
@@ -605,14 +669,145 @@ class ChatMemoryRepository:
             """,
             {**params, "page_size": page_size, "offset": offset},
         ).fetchall()
+        reply_targets = self._fetch_reply_targets(connection, rows)
+        media_archive = self._fetch_media_archive(connection, rows)
         return {
-            "items": [self._serialize_record(row, preview_limit=4000) for row in rows],
+            "items": [
+                self._serialize_record(
+                    row,
+                    preview_limit=4000,
+                    reply_targets=reply_targets,
+                    media_archive=media_archive,
+                )
+                for row in rows
+            ],
             "total": total,
             "page": page,
             "page_size": page_size,
             "page_count": (total + page_size - 1) // page_size if total else 0,
             "filters": filters,
         }
+
+    def _fetch_media_archive(
+        self, connection: sqlite3.Connection, rows: list[sqlite3.Row]
+    ) -> dict[str, dict[str, Any]]:
+        """批量读取 media 条目的归档行（media_id → 归档信息），避免 N+1。
+
+        只查 32 位 hex 的归档 id（emoji/poke/forward 的 id 语义不同，不可能是 hex32）。
+        """
+        wanted: set[str] = set()
+        for row in rows:
+            relation = _parse_relation_data(_row_value(row, "relation_data"))
+            media = relation.get("media") if isinstance(relation, dict) else None
+            if not isinstance(media, list):
+                continue
+            for item in media:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("kind") or "") not in _ARCHIVE_KIND_SET:
+                    continue
+                media_id = str(item.get("id") or "")
+                if _HEX32_RE.fullmatch(media_id):
+                    wanted.add(media_id)
+        if not wanted:
+            return {}
+        present = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = ?",
+                (MEDIA_ARCHIVE_TABLE_NAME,),
+            ).fetchone()
+            is not None
+        )
+        if not present:
+            return {}
+        result: dict[str, dict[str, Any]] = {}
+        for chunk_start in range(0, len(wanted), 400):
+            chunk = sorted(wanted)[chunk_start : chunk_start + 400]
+            placeholders = ", ".join("?" * len(chunk))
+            try:
+                archive_rows = connection.execute(
+                    f"SELECT media_id, kind, file_name, ext, mime_type, "
+                    f"size_bytes, created_at FROM {MEDIA_ARCHIVE_TABLE_NAME} "
+                    f"WHERE media_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+            except sqlite3.DatabaseError:
+                archive_rows = []
+            for archive_row in archive_rows:
+                result[str(archive_row["media_id"])] = {
+                    "media_id": str(archive_row["media_id"]),
+                    "kind": str(archive_row["kind"] or ""),
+                    "file_name": str(archive_row["file_name"] or ""),
+                    "ext": str(archive_row["ext"] or ""),
+                    "mime_type": str(archive_row["mime_type"] or ""),
+                    "size_bytes": int(archive_row["size_bytes"] or 0),
+                    "created_at": str(archive_row["created_at"] or ""),
+                }
+        return result
+
+    async def media_file(self, media_id: str) -> dict[str, Any]:
+        """按 media_id 读取归档行（媒体 API 用）；不存在抛 ValueError。"""
+        normalized = str(media_id or "").strip()
+        if not _HEX32_RE.fullmatch(normalized):
+            raise ValueError("媒体 ID 格式不正确")
+
+        def _query(connection: sqlite3.Connection) -> dict[str, Any]:
+            row = connection.execute(
+                f"SELECT media_id, kind, file_name, ext, mime_type, "
+                f"size_bytes, created_at FROM {MEDIA_ARCHIVE_TABLE_NAME} "
+                "WHERE media_id = ?",
+                (normalized,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("媒体未归档或已被清理")
+            return {
+                "media_id": str(row["media_id"]),
+                "kind": str(row["kind"] or ""),
+                "file_name": str(row["file_name"] or ""),
+                "ext": str(row["ext"] or ""),
+                "mime_type": str(row["mime_type"] or ""),
+                "size_bytes": int(row["size_bytes"] or 0),
+                "created_at": str(row["created_at"] or ""),
+            }
+
+        return await asyncio.to_thread(self._run_read, _query)
+
+    def _fetch_reply_targets(
+        self, connection: sqlite3.Connection, rows: list[sqlite3.Row]
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """批量读取 turn 解析 Reply 的目标记录（同 umo + turn_id 的 user 行）。
+
+        避免逐条查询目标的 N+1；目标内容用于展示"回复了谁、引用了什么"。
+        """
+        needed: dict[str, set[str]] = {}
+        for row in rows:
+            relation = _parse_relation_data(_row_value(row, "relation_data"))
+            reply = relation.get("reply") if isinstance(relation, dict) else None
+            if isinstance(reply, dict) and reply.get("resolution") == "turn":
+                turn_id = str(reply.get("target_turn_id") or "").strip()
+                if turn_id:
+                    needed.setdefault(str(row["umo"]), set()).add(turn_id)
+        targets: dict[tuple[str, str], dict[str, Any]] = {}
+        for umo, turn_ids in needed.items():
+            placeholders = ", ".join("?" * len(turn_ids))
+            try:
+                target_rows = connection.execute(
+                    f"SELECT * FROM {TABLE_NAME} "
+                    f"WHERE umo = ? AND role = 'user' AND turn_id IN ({placeholders}) "
+                    "ORDER BY created_at ASC, id ASC",
+                    (umo, *sorted(turn_ids)),
+                ).fetchall()
+            except sqlite3.DatabaseError:
+                target_rows = []
+            for target in target_rows:
+                raw = str(target["content"] or "")
+                rel = _parse_relation_data(_row_value(target, "relation_data"))
+                targets[(umo, str(target["turn_id"]))] = {
+                    "sender_nickname": str(target["sender_nickname"] or ""),
+                    "content": _render_content(raw, rel),
+                }
+        return targets
 
     @staticmethod
     def _paired_cte(connection: sqlite3.Connection) -> str:
@@ -631,7 +826,16 @@ class ChatMemoryRepository:
         ).fetchone()
         if row is None:
             raise ValueError(f"记录 #{record_id} 不存在")
-        return {"record": self._serialize_record(row, preview_limit=200_000)}
+        reply_targets = self._fetch_reply_targets(connection, [row])
+        media_archive = self._fetch_media_archive(connection, [row])
+        return {
+            "record": self._serialize_record(
+                row,
+                preview_limit=200_000,
+                reply_targets=reply_targets,
+                media_archive=media_archive,
+            )
+        }
 
     def _tool_records_query(
         self, connection: sqlite3.Connection, filters: dict[str, Any]
@@ -895,7 +1099,12 @@ class ChatMemoryRepository:
         )
 
     def _serialize_record(
-        self, row: sqlite3.Row, *, preview_limit: int
+        self,
+        row: sqlite3.Row,
+        *,
+        preview_limit: int,
+        reply_targets: dict[tuple[str, str], dict[str, Any]] | None = None,
+        media_archive: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         raw_content = str(row["content"] or "")
         relation_data = _parse_relation_data(_row_value(row, "relation_data"))
@@ -905,6 +1114,29 @@ class ChatMemoryRepository:
             rendered_content = rendered_content[:preview_limit].rstrip() + "…"
         content_kind = _parse_content_kind(row["content_kind"])
         created_at_utc, created_at_local = self._time_pair(row["created_at"])
+        reply_view = None
+        if isinstance(relation_data, dict):
+            reply = relation_data.get("reply")
+            if isinstance(reply, dict):
+                if reply.get("resolution") == "turn":
+                    key = (str(row["umo"]), str(reply.get("target_turn_id") or ""))
+                    target = (reply_targets or {}).get(key)
+                    reply_view = {
+                        "resolution": "turn",
+                        "target": str(
+                            (target or {}).get("sender_nickname") or ""
+                        ).strip()
+                        or "未知成员",
+                        "text": str((target or {}).get("content") or "")[:300],
+                    }
+                else:
+                    reply_view = {
+                        "resolution": "snapshot",
+                        "target": str(reply.get("target_nickname") or "").strip()
+                        or "未知成员",
+                        "text": str(reply.get("fallback_text") or "")[:300],
+                    }
+        media_view = self._media_view(relation_data, media_archive)
         return {
             "record_id": int(row["id"]),
             "role": str(row["role"]),
@@ -933,9 +1165,50 @@ class ChatMemoryRepository:
             "persona_id": _optional_str(_row_value(row, "persona_id")),
             "send_status": _optional_str(_row_value(row, "send_status")),
             "relation_data": relation_data,
+            "reply_view": reply_view,
+            "media_view": media_view,
             "created_at": created_at_local,
             "created_at_utc": created_at_utc,
         }
+
+    @staticmethod
+    def _media_view(
+        relation_data: dict[str, Any] | None,
+        media_archive: dict[str, dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        """把 media 条目渲染成前端可直接展示的列表（含归档状态）。"""
+        media = (
+            relation_data.get("media")
+            if isinstance(relation_data, dict)
+            else None
+        )
+        if not isinstance(media, list):
+            return []
+        view: list[dict[str, Any]] = []
+        for item in media:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "")
+            media_id = str(item.get("id") or "")
+            entry: dict[str, Any] = {
+                "kind": kind,
+                "id": media_id or None,
+                "label": MEDIA_KIND_LABELS.get(kind, "⟦媒体⟧"),
+                "name": str(item.get("name") or ""),
+                "poke_type": str(item.get("type") or ""),
+                "poke_label": POKE_TYPE_LABELS.get(str(item.get("type") or ""), ""),
+                "archived": False,
+            }
+            archive_row = (media_archive or {}).get(media_id)
+            if isinstance(archive_row, dict):
+                entry["archived"] = True
+                entry["media_id"] = media_id
+                entry["mime"] = str(archive_row.get("mime_type") or "")
+                entry["size"] = int(archive_row.get("size_bytes") or 0)
+                entry["file"] = str(archive_row.get("file_name") or "")
+                entry["created_at"] = str(archive_row.get("created_at") or "")
+            view.append(entry)
+        return view
 
     def _local_time(self, value: Any) -> str:
         return self._time_pair(value)[1]
@@ -997,16 +1270,23 @@ def _parse_relation_data(value: Any) -> dict[str, Any] | None:
     mentions = parsed.get("mentions")
     if not isinstance(mentions, list):
         mentions = []
+    media = parsed.get("media")
+    if not isinstance(media, list):
+        media = []
     reply = parsed.get("reply")
     if reply is not None and not isinstance(reply, dict):
         reply = None
-    return {"v": 1, "mentions": mentions, "reply": reply}
+    return {"v": 1, "mentions": mentions, "reply": reply, "media": media}
 
 
 def _render_content(template: str, relation_data: dict[str, Any] | None) -> str:
     if not relation_data:
-        return template.replace(AT_TOKEN_ESCAPED, AT_TOKEN_LITERAL)
+        value = template.replace(AT_TOKEN_ESCAPED, AT_TOKEN_LITERAL)
+        for prefix in _MEDIA_PREFIXES:
+            value = value.replace(f"⟦CM_LITERAL_{prefix}:", f"⟦CM_{prefix}:")
+        return _localize_pure_media_placeholder(value)
     mentions = relation_data.get("mentions") or []
+    media = relation_data.get("media") or []
 
     def replace(match: re.Match[str]) -> str:
         index = int(match.group(1))
@@ -1017,7 +1297,46 @@ def _render_content(template: str, relation_data: dict[str, Any] | None) -> str:
             return "@全体成员"
         return "@" + str(mention.get("nickname") or "未知成员").strip()
 
-    return AT_TOKEN_RE.sub(replace, template).replace(AT_TOKEN_ESCAPED, AT_TOKEN_LITERAL)
+    def replace_media(match: re.Match[str]) -> str:
+        index = int(match.group(1))
+        if index >= len(media) or not isinstance(media[index], dict):
+            return "⟦媒体⟧"
+        return MEDIA_KIND_LABELS.get(str(media[index].get("kind") or ""), "⟦媒体⟧")
+
+    value = AT_TOKEN_RE.sub(replace, template)
+    value = MEDIA_TOKEN_RE.sub(replace_media, value)
+    value = value.replace(AT_TOKEN_ESCAPED, AT_TOKEN_LITERAL)
+    for prefix in _MEDIA_PREFIXES:
+        value = value.replace(f"⟦CM_LITERAL_{prefix}:", f"⟦CM_{prefix}:")
+    if not value.strip() and media:
+        labels = [
+            MEDIA_KIND_LABELS.get(str(item.get("kind") or ""), "")
+            for item in media
+            if isinstance(item, dict)
+        ]
+        value = " ".join(label for label in labels if label)
+    # 仅当 media 非空（纯媒体占位）才本地化，避免把用户真的输入 "[image]" 四字误翻
+    return _localize_pure_media_placeholder(value) if media else value
+
+
+# 纯媒体正文存的英文占位（CM content_placeholder）：整串相等时本地化为中文标签，
+# 与混合消息 token 渲染出的 MEDIA_KIND_LABELS 保持一致。
+_PURE_MEDIA_EN_PLACEHOLDERS = {
+    "[image]": "⟦图片⟧",
+    "[video]": "⟦视频⟧",
+    "[voice]": "⟦语音⟧",
+    "[file]": "⟦文件⟧",
+    "[emoji]": "⟦表情⟧",
+    "[forward]": "⟦转发消息⟧",
+    "[poke]": "⟦戳一戳⟧",
+}
+
+
+def _localize_pure_media_placeholder(value: str) -> str:
+    stripped = value.strip()
+    if stripped in _PURE_MEDIA_EN_PLACEHOLDERS:
+        return _PURE_MEDIA_EN_PLACEHOLDERS[stripped]
+    return value
 
 
 def _escape_like(value: str) -> str:

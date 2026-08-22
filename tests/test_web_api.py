@@ -97,6 +97,7 @@ class WebApiTestCase(unittest.TestCase):
                 "/chat_memory_ui/query",
                 "/chat_memory_ui/record",
                 "/chat_memory_ui/tools",
+                "/chat_memory_ui/media/<media_id>",
             },
         )
         self.assertTrue(all(set(route[2]) <= {"GET", "POST"} for route in context.routes))
@@ -190,6 +191,83 @@ class WebApiTestCase(unittest.TestCase):
         )
         response = asyncio.run(controller.update_settings())
         self.assertEqual(response[1], 400)
+
+    def test_media_endpoint_base64_and_raw(self):
+        import base64 as b64
+        import tempfile
+
+        media_id = "ab" * 16
+        payload = b"\x89PNG\r\nfake"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "202608").mkdir()
+            (root / "202608" / f"{media_id}.png").write_bytes(payload)
+
+            class MediaRepository(Repository):
+                async def media_file(self, media_id):
+                    return {
+                        "media_id": media_id,
+                        "kind": "image",
+                        "file_name": f"{media_id}.png",
+                        "ext": "png",
+                        "mime_type": "image/png",
+                        "size_bytes": len(payload),
+                        "created_at": "2026-08-11 02:00:00",
+                    }
+
+            module = load_module(args={"as": "base64"})
+            controller = module.ChatMemoryUiWebApi(
+                Context(), MediaRepository(), media_root=root
+            )
+            response = asyncio.run(controller.media(media_id))
+            self.assertTrue(response["success"])
+            self.assertEqual(response["data"]["mime"], "image/png")
+            self.assertEqual(b64.b64decode(response["data"]["data"]), payload)
+
+            # as=thumb：无 PIL 时回退原图（成功返回，不报错）
+            module_thumb = load_module(args={"as": "thumb"})
+            controller_thumb = module_thumb.ChatMemoryUiWebApi(
+                Context(), MediaRepository(), media_root=root
+            )
+            thumb = asyncio.run(controller_thumb.media(media_id))
+            self.assertTrue(thumb["success"])
+            self.assertEqual(thumb["data"]["kind"], "image")
+            self.assertTrue(len(thumb["data"]["data"]) > 0)
+
+            module2 = load_module(args={})
+            controller2 = module2.ChatMemoryUiWebApi(
+                Context(), MediaRepository(), media_root=root
+            )
+            response2 = asyncio.run(controller2.media(media_id))
+            # 元组返回（AstrBot 运行时会包成 Response）：(bytes, status, headers)
+            self.assertEqual(response2[1], 200)
+            self.assertEqual(response2[0], payload)
+            self.assertEqual(response2[2]["Content-Type"], "image/png")
+
+    def test_media_endpoint_missing_archive_and_missing_root(self):
+        media_id = "cd" * 16
+
+        class EmptyRepository(Repository):
+            async def media_file(self, media_id):
+                raise ValueError("媒体未归档或已被清理")
+
+        module = load_module(args={})
+        controller = module.ChatMemoryUiWebApi(Context(), EmptyRepository())
+        response = asyncio.run(controller.media(media_id))
+        self.assertEqual(response[1], 400)
+        self.assertFalse(response[0]["success"])
+
+        class RowRepository(Repository):
+            async def media_file(self, media_id):
+                return {"media_id": media_id, "file_name": f"{media_id}.png",
+                        "kind": "image", "mime_type": "image/png",
+                        "size_bytes": 4, "created_at": "2026-08-11 02:00:00"}
+
+        module2 = load_module(args={})
+        controller2 = module2.ChatMemoryUiWebApi(Context(), RowRepository())
+        response2 = asyncio.run(controller2.media(media_id))
+        self.assertEqual(response2[1], 503)
+        self.assertFalse(response2[0]["success"])
 
 
 if __name__ == "__main__":

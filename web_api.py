@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -16,6 +18,9 @@ RepositoryUpdater = Callable[
     [str, bool], Awaitable[tuple[ChatMemoryRepository, dict[str, Any]]]
 ]
 
+# base64 内联模式的大小上限（避免大视频把 JSON 撑爆；超限引导走下载）
+_BASE64_MAX_BYTES = 16 * 1024 * 1024
+
 
 class ChatMemoryUiWebApi:
     def __init__(
@@ -25,6 +30,7 @@ class ChatMemoryUiWebApi:
         *,
         default_database_path: str | Path | None = None,
         repository_updater: RepositoryUpdater | None = None,
+        media_root: str | Path | None = None,
     ) -> None:
         self.context = context
         self.repository = repository
@@ -32,13 +38,16 @@ class ChatMemoryUiWebApi:
             default_database_path or repository.db_path
         ).resolve(strict=False)
         self.repository_updater = repository_updater
+        self.media_root = (
+            Path(media_root).resolve(strict=False) if media_root else None
+        )
 
     async def about(self):
         return _ok(
             {
                 "name": PLUGIN_NAME,
                 "display_name": "ChatMemory 查询台",
-                "version": "1.1.0",
+                "version": "1.2.0",
                 "read_only": True,
                 "default_page_size": self.repository.default_page_size,
                 "max_page_size": self.repository.max_page_size,
@@ -105,6 +114,65 @@ class ChatMemoryUiWebApi:
         raw_id = request.args.get("id", "")
         return await self._call(self.repository.record, raw_id)
 
+    async def media(self, media_id):
+        """媒体二进制端点：默认返回原始字节；``?as=base64`` 返回内联 JSON。"""
+        try:
+            row = await self.repository.media_file(media_id)
+        except ValueError as exc:
+            return _error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("[ChatMemoryUI] 媒体查询失败")
+            return _error(f"查询失败：{exc}", 500)
+        if self.media_root is None:
+            return _error("媒体目录不可用", 503)
+        created_at = str(row.get("created_at") or "")
+        month = created_at[:7].replace("-", "")
+        if not month.isdigit() or len(month) != 6:
+            return _error("归档记录时间异常", 500)
+        path = self.media_root / month / str(row.get("file_name") or "")
+        try:
+            data = await asyncio.to_thread(path.read_bytes)
+        except OSError:
+            return _error("媒体文件已缺失", 404)
+        if len(data) != int(row.get("size_bytes") or 0):
+            logger.warning(
+                "[ChatMemoryUI] 媒体文件大小与归档记录不一致：%s", media_id[:8]
+            )
+        mime = str(row.get("mime_type") or "") or "application/octet-stream"
+        want_mode = str(request.args.get("as", "")).strip().lower()
+        if want_mode in ("base64", "thumb"):
+            if len(data) > _BASE64_MAX_BYTES:
+                return _error("媒体过大，请使用下载方式获取", 413)
+            payload = {
+                "media_id": str(row.get("media_id") or ""),
+                "kind": str(row.get("kind") or ""),
+                "mime": mime,
+                "size": len(data),
+                "data": base64.b64encode(data).decode("ascii"),
+            }
+            if want_mode == "thumb" and str(row.get("kind") or "") == "image":
+                thumb = await asyncio.to_thread(_downscale_image, data)
+                if thumb is not None:
+                    thumb_data, thumb_mime = thumb
+                    payload.update(
+                        {"mime": thumb_mime, "size": len(thumb_data),
+                         "data": base64.b64encode(thumb_data).decode("ascii")}
+                    )
+            return _ok(payload)
+        disposition = "attachment" if str(row.get("kind") or "") == "file" else "inline"
+        # 元组返回：AstrBot 的 _coerce_view_result 会把它包成 Starlette Response
+        # （content-type 等头原样透传），测试环境无需安装 starlette。
+        return (
+            data,
+            200,
+            {
+                "Content-Type": mime,
+                "Content-Disposition": disposition,
+                "Content-Length": str(len(data)),
+                "Cache-Control": "private, max-age=86400",
+            },
+        )
+
     async def _apply_settings(
         self, database_path: str, immutable_fallback: bool
     ) -> dict[str, Any]:
@@ -155,6 +223,12 @@ class ChatMemoryUiWebApi:
             ("query", self.query_records, ["POST"], "Query ChatMemory records"),
             ("record", self.record_detail, ["GET"], "ChatMemory record detail"),
             ("tools", self.query_tools, ["POST"], "Query ChatMemory tool calls"),
+            (
+                "media/<media_id>",
+                self.media,
+                ["GET"],
+                "ChatMemory archived media file",
+            ),
         )
         for path, handler, methods, description in endpoints:
             self.context.register_web_api(
@@ -169,6 +243,30 @@ async def _json_body() -> dict[str, Any] | None:
     except Exception:
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def _downscale_image(data: bytes, max_side: int = 512):
+    """把图片缩到最长边 ≤ max_side；PIL 不可用或失败返回 None（调用方回退原图）。"""
+    try:
+        from io import BytesIO
+
+        from PIL import Image
+    except Exception:
+        return None
+    try:
+        with Image.open(BytesIO(data)) as image:
+            image.thumbnail((max_side, max_side))
+            if image.mode in ("RGBA", "LA", "P"):
+                fmt = "PNG"
+                mime = "image/png"
+            else:
+                fmt = "JPEG"
+                mime = "image/jpeg"
+            buffer = BytesIO()
+            image.save(buffer, format=fmt)
+            return buffer.getvalue(), mime
+    except Exception:
+        return None
 
 
 def _ok(data: Any) -> dict[str, Any]:

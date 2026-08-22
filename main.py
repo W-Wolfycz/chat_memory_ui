@@ -56,6 +56,7 @@ class ChatMemoryUiPlugin(Star):
             self.repository,
             default_database_path=self.default_database_path,
             repository_updater=self._update_repository,
+            media_root=self._media_root(),
         )
         self.web_api.register()
         logger.info(
@@ -72,6 +73,18 @@ class ChatMemoryUiPlugin(Star):
                 return Path(str(runtime_path)).expanduser().resolve(strict=False)
 
         return (StarTools.get_data_dir(TARGET_PLUGIN_NAME) / "chat_memory.db").resolve(
+            strict=False
+        )
+
+    def _media_root(self) -> Path:
+        """ChatMemory 媒体归档目录（media/<YYYYMM>/<media_id>.<ext>）。"""
+        registered = self._resolve_registered_chat_memory()
+        if registered is not None:
+            archiver = getattr(registered, "media_archiver", None)
+            media_dir = getattr(archiver, "media_dir", None)
+            if media_dir:
+                return Path(str(media_dir)).expanduser().resolve(strict=False)
+        return (StarTools.get_data_dir(TARGET_PLUGIN_NAME) / "media").resolve(
             strict=False
         )
 

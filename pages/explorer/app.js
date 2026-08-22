@@ -88,6 +88,140 @@ function formatBytes(value) {
   return `${(amount / 1024 ** 3).toFixed(2)} GB`;
 }
 
+function base64ToObjectUrl(dataBase64, mime) {
+  const binary = atob(dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return URL.createObjectURL(new Blob([bytes], { type: mime || 'application/octet-stream' }));
+}
+
+async function fetchMediaObjectUrl(mediaId) {
+  const data = unwrap(await apiGet(`media/${mediaId}`, { as: 'base64' }));
+  return base64ToObjectUrl(data.data, data.mime);
+}
+
+const ARCHIVE_MEDIA_KINDS = new Set(['image', 'video', 'voice', 'file']);
+
+function downloadMedia(mediaId, name) {
+  // 优先走 Plugin Page 原生下载（带鉴权、直接取原始字节）；
+  // 无 bridge 时回退 base64 → blob → <a download>。
+  if (bridge && typeof bridge.download === 'function') {
+    return Promise.resolve(bridge.download(`media/${mediaId}`, {}, name || 'download'));
+  }
+  return fetchMediaObjectUrl(mediaId).then((url) => {
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = name || 'download';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  });
+}
+
+function mediaDetailHtml(media) {
+  if (media.archived) {
+    const mid = escapeHtml(media.media_id);
+    const size = escapeHtml(formatBytes(media.size));
+    const okTag = '<span class="media-state-ok">已归档</span>';
+    const downloadButton = `<button type="button" class="media-download-button" data-download-id="${mid}" data-download-name="${escapeHtml(media.name || media.file || media.kind)}">下载</button>`;
+    if (media.kind === 'image') {
+      return `<figure class="media-item"><div class="media-loading" data-media-id="${mid}" data-kind="image"><span class="loader"></span> 缩略图加载中…</div><figcaption class="media-actions">image · ${size} ${okTag}${downloadButton}</figcaption></figure>`;
+    }
+    if (media.kind === 'voice') {
+      return `<figure class="media-item"><audio controls preload="none" data-media-id="${mid}" data-kind="voice"></audio><figcaption class="media-actions">voice · ${size} ${okTag}${downloadButton}</figcaption></figure>`;
+    }
+    if (media.kind === 'video') {
+      return `<figure class="media-item"><video controls preload="none" data-media-id="${mid}" data-kind="video"></video><figcaption class="media-actions">video · ${size} ${okTag}${downloadButton}</figcaption></figure>`;
+    }
+    if (media.kind === 'file') {
+      const name = escapeHtml(media.name || media.file || 'file');
+      return `<figure class="media-item"><figcaption class="media-actions">file ${name} · ${size} ${okTag}${downloadButton}</figcaption></figure>`;
+    }
+  }
+  let label;
+  if (media.kind === 'poke') {
+    label = `poke${media.poke_label ? `·${media.poke_label}` : ''}${media.id ? ` · 目标 ${media.id}` : ''}`;
+  } else if (media.kind === 'emoji' && media.id) {
+    label = `emoji #${media.id}`;
+  } else if (media.kind === 'forward' && media.id) {
+    label = `forward #${media.id}`;
+  } else if (media.kind === 'file') {
+    label = media.name ? `file ${media.name}` : 'file';
+  } else {
+    label = media.kind;
+  }
+  const archiveKind = ARCHIVE_MEDIA_KINDS.has(media.kind);
+  const stateClass = archiveKind && !media.archived ? 'not-archived' : 'plain';
+  const stateTag = archiveKind && !media.archived ? '<span class="media-state-warn">未归档</span>' : '';
+  return `<figure class="media-item ${stateClass}">
+    <div class="media-chip">
+      <span class="media-chip-label">${escapeHtml(label)}</span>
+      ${stateTag}
+    </div>
+  </figure>`;
+}
+
+function attachDetailMedia(root) {
+  root.querySelectorAll('[data-media-id]').forEach((element) => {
+    const mediaId = element.dataset.mediaId;
+    const kind = element.dataset.kind;
+    const as = kind === 'image' ? 'thumb' : 'base64';
+    apiGet(`media/${mediaId}`, { as })
+      .then((response) => {
+        const data = unwrap(response);
+        const url = base64ToObjectUrl(data.data, data.mime);
+        if (kind === 'image') {
+          element.outerHTML = `<img class="media-image thumb" src="${url}" alt="历史图片" title="双击查看原图" />`;
+          const img = root.querySelector(`img.media-image[src="${url}"]`);
+          if (img) bindImageFullView(img, mediaId, url);
+        } else if (kind === 'voice' || kind === 'video') {
+          element.src = url;
+        }
+      })
+      .catch(() => {
+        if (kind === 'image') {
+          element.innerHTML = '图片加载失败（归档可能已清理）';
+        } else {
+          element.classList.add('failed');
+        }
+      });
+  });
+  root.querySelectorAll('[data-download-id]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const mediaId = button.dataset.downloadId;
+      const name = button.dataset.downloadName || 'download';
+      button.disabled = true;
+      button.textContent = '下载中…';
+      downloadMedia(mediaId, name)
+        .then(() => { button.disabled = false; button.textContent = '下载'; })
+        .catch(() => { button.disabled = false; button.textContent = '下载失败'; });
+    });
+  });
+}
+
+function bindImageFullView(img, mediaId, thumbUrl) {
+  let fullUrl = null;
+  img.addEventListener('dblclick', () => {
+    if (fullUrl) {
+      img.src = thumbUrl;
+      img.classList.add('thumb');
+      img.classList.remove('full');
+      fullUrl = null;
+      return;
+    }
+    img.classList.add('loading');
+    fetchMediaObjectUrl(mediaId)
+      .then((url) => {
+        fullUrl = url;
+        img.src = url;
+        img.classList.remove('thumb');
+        img.classList.add('full');
+        img.classList.remove('loading');
+      })
+      .catch(() => img.classList.remove('loading'));
+  });
+}
+
 function escapeHtml(value) {
   return String(value ?? '')
     .replaceAll('&', '&amp;')
@@ -169,20 +303,25 @@ const icons = {
   conversation: '<svg viewBox="0 0 24 24"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-5 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/></svg>',
   users: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M3 21v-2a6 6 0 0 1 12 0v2M16 4.5a4 4 0 0 1 0 7M17 15a6 6 0 0 1 4 5.7"/></svg>',
   tools: '<svg viewBox="0 0 24 24"><path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7Z"/></svg>',
+  media: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m5 17 4.5-4.5 3 3L16 12l3 3"/></svg>',
 };
 
 function renderOverview(data) {
   state.overview = data;
   const summary = data.summary || {};
   const tools = data.tools || {};
+  const media = data.media || {};
   const toolLabel = tools.present ? '工具调用' : '工具调用（无表）';
   const toolValue = tools.present ? tools.total_calls : '—';
+  const mediaLabel = media.present ? '媒体归档' : '媒体归档（无表）';
+  const mediaValue = media.present ? media.total_files : '—';
   $('#metrics-grid').innerHTML = [
     metricCard(icons.records, '', summary.total_records, '归档记录'),
     metricCard(icons.source, 'teal', summary.total_umos, 'UMO 来源'),
     metricCard(icons.conversation, '', summary.total_conversations, 'Conversation'),
     metricCard(icons.users, 'amber', summary.total_users, '独立用户'),
     metricCard(icons.tools, '', toolValue, toolLabel),
+    metricCard(icons.media, 'teal', mediaValue, mediaLabel),
   ].join('');
 
   renderActivity(data.daily || []);
@@ -234,7 +373,7 @@ function renderDatabaseDetails(database) {
   $('#database-details').innerHTML = `
     <div><dt>路径</dt><dd title="${escapeHtml(database.path || '')}">${escapeHtml(database.path || '—')}</dd></div>
     <div><dt>读取模式</dt><dd>${escapeHtml(database.mode || '—')}</dd></div>
-    <div><dt>Schema</dt><dd>user_version=${escapeHtml(database.user_version ?? '—')}${database.tool_table_present ? ' · 工具表已存在' : ' · 无工具表（旧库）'}</dd></div>
+    <div><dt>Schema</dt><dd>user_version=${escapeHtml(database.user_version ?? '—')}${database.tool_table_present ? ' · 工具表已存在' : ' · 无工具表（旧库）'}${database.media_table_present ? ' · 媒体归档表已存在' : ' · 无归档表（旧库）'}</dd></div>
     <div><dt>Journal</dt><dd>${escapeHtml(database.journal_mode || '—')} · 主库 ${escapeHtml(formatBytes(database.main_size))} · WAL ${escapeHtml(formatBytes(database.wal_size))}</dd></div>`;
 }
 
@@ -509,14 +648,19 @@ function renderRecords(items, keyword) {
       record.persona_id ? `<span class="badge">persona:${escapeHtml(record.persona_id)}</span>` : '',
       `<span class="badge" title="${escapeHtml(record.umo)}">${escapeHtml(compactId(record.umo, 44))}</span>`,
     ].filter(Boolean).join('');
+    const replyView = record.reply_view;
+    const replyBlock = replyView
+      ? `<div class="reply-quote" title="回复关系（resolution=${escapeHtml(replyView.resolution)}）">↩ 回复 <strong>${escapeHtml(replyView.target)}</strong>${replyView.text ? `：${escapeHtml(replyView.text)}` : ''}</div>`
+      : '';
     return `<article class="record-card ${assistant ? 'assistant' : 'user'}">
       <div class="role-avatar">${assistant ? 'AI' : 'U'}</div>
       <div class="record-main">
         <div class="record-header"><span class="record-sender" title="${escapeHtml(sender)}">${escapeHtml(sender)}</span><span class="record-time">${escapeHtml(record.created_at || record.created_at_utc || '—')}</span></div>
+        ${replyBlock}
         <div class="record-content">${highlight(record.content || '(空消息)', keyword)}${record.content_truncated ? '\n… 列表预览已截断，打开详情查看完整内容' : ''}</div>
         <div class="record-meta">${badges}</div>
       </div>
-      <button class="record-detail-button" data-record-id="${record.record_id}">详情 #${record.record_id}</button>
+      <button class="record-detail-button" data-record-id="${record.record_id}">详情 #${record.record_id} ›</button>
     </article>`;
   }).join('');
   document.querySelectorAll('[data-record-id]').forEach((button) => {
@@ -551,15 +695,29 @@ async function openDetail(id) {
 
 function renderDetail(record) {
   $('#detail-title').textContent = `记录 #${record.record_id}`;
-  const omitted = new Set(['content', 'content_template', 'relation_data']);
+  const omitted = new Set(['content', 'content_template', 'relation_data', 'reply_view', 'media_view']);
   const fields = Object.entries(record).filter(([key]) => !omitted.has(key));
   const relation = record.relation_data ? JSON.stringify(record.relation_data, null, 2) : 'null';
+  const mentions = Array.isArray(record.relation_data?.mentions) ? record.relation_data.mentions : [];
+  const mediaView = Array.isArray(record.media_view) ? record.media_view : [];
+  const replyView = record.reply_view;
+  const relationBlocks = [
+    replyView ? `<section class="detail-section"><h3>引用（回复关系）</h3>
+      <div class="detail-item"><div class="detail-key">回复对象</div><div class="detail-value">${escapeHtml(replyView.target)} · ${escapeHtml(replyView.resolution)}</div></div>
+      ${replyView.text ? `<pre class="detail-json">${escapeHtml(replyView.text)}</pre>` : '<div class="detail-value">（turn 解析未找到目标原文）</div>'}
+    </section>` : '',
+    mediaView.length ? `<section class="detail-section"><h3>媒体（${mediaView.length}）</h3><div class="media-gallery">${mediaView.map((media) => mediaDetailHtml(media)).join('')}</div></section>` : '',
+    mentions.length ? `<section class="detail-section"><h3>提及（At）</h3><div class="detail-grid">${mentions.map((mention) => `
+      <div class="detail-item"><div class="detail-key">${mention.all ? '全体成员' : (mention.nickname || '未知成员')}</div><div class="detail-value">${escapeHtml(mention.all ? '@全体' : `@${mention.nickname || '未知成员'}`)}</div></div>`).join('')}</div></section>` : '',
+  ].filter(Boolean).join('');
   $('#detail-content').innerHTML = `
     <div class="detail-message">${escapeHtml(record.content || '(空消息)')}</div>
+    ${relationBlocks}
     <section class="detail-section"><h3>字段</h3><div class="detail-grid">${fields.map(([key, value]) => `
       <div class="detail-item"><div class="detail-key">${escapeHtml(key)}</div><div class="detail-value">${escapeHtml(Array.isArray(value) ? value.join(', ') : value ?? 'null')}</div></div>`).join('')}</div></section>
     <section class="detail-section"><h3>原始 content_template</h3><pre class="detail-json">${escapeHtml(record.content_template || '')}</pre></section>
     <section class="detail-section"><h3>relation_data</h3><pre class="detail-json">${escapeHtml(relation)}</pre></section>`;
+  attachDetailMedia($('#detail-content'));
 }
 
 function collectToolQuery(page = state.toolPage) {
