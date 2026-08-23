@@ -47,7 +47,7 @@ class ChatMemoryUiWebApi:
             {
                 "name": PLUGIN_NAME,
                 "display_name": "ChatMemory 查询台",
-                "version": "1.2.0",
+                "version": "1.2.1",
                 "read_only": True,
                 "default_page_size": self.repository.default_page_size,
                 "max_page_size": self.repository.max_page_size,
@@ -160,6 +160,10 @@ class ChatMemoryUiWebApi:
                     )
             return _ok(payload)
         disposition = "attachment" if str(row.get("kind") or "") == "file" else "inline"
+        if str(row.get("kind") or "") == "file":
+            from urllib.parse import quote
+
+            disposition += f"; filename*=UTF-8''{quote(str(row.get('file_name') or ''))}"
         # 元组返回：AstrBot 的 _coerce_view_result 会把它包成 Starlette Response
         # （content-type 等头原样透传），测试环境无需安装 starlette。
         return (

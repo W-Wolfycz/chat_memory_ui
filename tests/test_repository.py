@@ -493,6 +493,14 @@ class RepositoryTestCase(unittest.TestCase):
             # 无 relation 的旧记录：历史纯媒体占位同样本地化
             ("bot:FriendMessage:u1", "cid-loc", "u1", "user", "[image]",
              '["image"]', "turn-legacy", None),
+            # 无 relation 的旧记录 + text kind：用户手打的 "[image]" 不得误翻
+            ("bot:FriendMessage:u1", "cid-loc", "u1", "user", "[image]",
+             '["text"]', "turn-legacy-text", None),
+            # media 非空但全是 poke：字面 "[image]" 不得误翻（按占位 kind 精确判断）
+            ("bot:FriendMessage:u1", "cid-loc", "u1", "user", "[image]",
+             '["text", "poke"]', "turn-mixed-poke",
+             json.dumps({"v": 1, "mentions": [], "media": [
+                 {"kind": "poke", "id": "10001", "type": "666"}]}, ensure_ascii=False)),
         ]
         for row in rows:
             connection.execute(
@@ -511,6 +519,35 @@ class RepositoryTestCase(unittest.TestCase):
         self.assertEqual(by_turn["turn-pure"], "⟦图片⟧")
         self.assertEqual(by_turn["turn-typed"], "[image]")
         self.assertEqual(by_turn["turn-legacy"], "⟦图片⟧")
+        self.assertEqual(by_turn["turn-legacy-text"], "[image]")
+        self.assertEqual(by_turn["turn-mixed-poke"], "[image]")
+
+    def test_media_file_missing_table_and_detail_view(self):
+        """media_file 表缺失 → ValueError（400 语义）；详情接口同样带 media_view。"""
+        path = Path(self.temp_dir.name) / "media_detail.db"
+        make_database(path)
+        connection = sqlite3.connect(path)
+        media_id = "ab" * 16
+        relation = json.dumps({"v": 1, "mentions": [], "media": [
+            {"kind": "image", "id": media_id}]}, ensure_ascii=False)
+        connection.execute(
+            "UPDATE chat_memory_records SET relation_data = ? WHERE turn_id = ?",
+            (relation, "turn-b"),
+        )
+        connection.commit()
+        connection.close()
+        repo = ChatMemoryRepository(
+            path, timezone=timezone(timedelta(hours=8), name="Asia/Shanghai")
+        )
+        # 表不存在：不报 DatabaseUnavailableError，而是 ValueError（媒体未归档语义）
+        with self.assertRaises(ValueError):
+            asyncio.run(repo.media_file(media_id))
+        # 详情接口返回 media_view（未归档）
+        result = asyncio.run(repo.query({"page_size": 50}))
+        item = next(x for x in result["items"] if x["turn_id"] == "turn-b")
+        detail = asyncio.run(repo.record(item["record_id"]))
+        self.assertEqual(len(detail["record"]["media_view"]), 1)
+        self.assertFalse(detail["record"]["media_view"][0]["archived"])
 
 
 if __name__ == "__main__":

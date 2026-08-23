@@ -2,7 +2,7 @@ name: chat_memory_ui
 display_name: ChatMemory 查询台
 short_desc: 为 ChatMemory 提供只读检索、筛选、记录详情与历史媒体回看页面。
 desc: ChatMemory 的专用只读 Plugin Page，支持全文检索、会话与用户筛选、状态和内容类型筛选、分页、统计概览、数据库健康诊断，以及历史媒体（图片/语音/视频/文件）回看与下载。
-version: 1.2.0
+version: 1.2.1
 author: Wolfycz
 repo: "https://github.com/W-Wolfycz/chat_memory_ui"
 astrbot_version: ">=4.24.2,<5"

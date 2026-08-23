@@ -335,3 +335,4 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .media-download-button:hover { border-color: var(--accent); background: var(--accent-soft); }
 .media-download-button:disabled { opacity: .6; cursor: default; }
 
+.media-error { color: var(--amber); font-size: 12px; margin-top: 2px; }

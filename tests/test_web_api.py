@@ -244,6 +244,37 @@ class WebApiTestCase(unittest.TestCase):
             self.assertEqual(response2[0], payload)
             self.assertEqual(response2[2]["Content-Type"], "image/png")
 
+    def test_media_raw_file_disposition_filename(self):
+        """file 类 raw 下载：Content-Disposition 为 attachment 且带 filename*。"""
+        import tempfile
+
+        media_id = "ef" * 16
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "202608").mkdir()
+            (root / "202608" / f"{media_id}.pdf").write_bytes(b"%PDF-fake")
+
+            class FileRepository(Repository):
+                async def media_file(self, media_id):
+                    return {
+                        "media_id": media_id,
+                        "kind": "file",
+                        "file_name": f"{media_id}.pdf",
+                        "ext": "pdf",
+                        "mime_type": "application/pdf",
+                        "size_bytes": 9,
+                        "created_at": "2026-08-11 02:00:00",
+                    }
+
+            module = load_module(args={})
+            controller = module.ChatMemoryUiWebApi(
+                Context(), FileRepository(), media_root=root
+            )
+            response = asyncio.run(controller.media(media_id))
+            disposition = response[2]["Content-Disposition"]
+            self.assertIn("attachment", disposition)
+            self.assertIn(f"filename*=UTF-8''{media_id}.pdf", disposition)
+
     def test_media_endpoint_missing_archive_and_missing_root(self):
         media_id = "cd" * 16
 

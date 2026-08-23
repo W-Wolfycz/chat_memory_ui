@@ -1,2 +1,2 @@
 tzdata>=2025.2; platform_system == "Windows"
-
+Pillow>=10.0.0

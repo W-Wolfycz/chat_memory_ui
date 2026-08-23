@@ -52,10 +52,10 @@ VALID_KINDS = {
     "poke",
 }
 AT_TOKEN_RE = re.compile(r"⟦CM_AT:(\d+)⟧")
-AT_TOKEN_LITERAL = "⟦CM_AT:"
-AT_TOKEN_ESCAPED = "⟦CM_LITERAL_AT:"
+# 与 chat_memory.relation_codec 对称：用户正文 ⟦/⟧ 的哨兵字符，展示侧还原
+_SENTINEL_LEFT = "⦑"
+_SENTINEL_RIGHT = "⦒"
 # 媒体/动作位置 token(relation v1 新增 media 数组),UI 渲染为可读占位
-_MEDIA_PREFIXES = ("IMAGE", "VIDEO", "VOICE", "FILE", "EMOJI", "FORWARD", "POKE")
 MEDIA_TOKEN_RE = re.compile(
     r"⟦CM_(?:IMAGE|VIDEO|VOICE|FILE|EMOJI|FORWARD|POKE):(\d+)⟧"
 )
@@ -753,6 +753,13 @@ class ChatMemoryRepository:
             raise ValueError("媒体 ID 格式不正确")
 
         def _query(connection: sqlite3.Connection) -> dict[str, Any]:
+            table_exists = connection.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = ?",
+                (MEDIA_ARCHIVE_TABLE_NAME,),
+            ).fetchone()
+            if table_exists is None:
+                raise ValueError("媒体未归档或已被清理")
             row = connection.execute(
                 f"SELECT media_id, kind, file_name, ext, mime_type, "
                 f"size_bytes, created_at FROM {MEDIA_ARCHIVE_TABLE_NAME} "
@@ -803,9 +810,10 @@ class ChatMemoryRepository:
             for target in target_rows:
                 raw = str(target["content"] or "")
                 rel = _parse_relation_data(_row_value(target, "relation_data"))
+                kinds = _parse_content_kind(_row_value(target, "content_kind"))
                 targets[(umo, str(target["turn_id"]))] = {
                     "sender_nickname": str(target["sender_nickname"] or ""),
-                    "content": _render_content(raw, rel),
+                    "content": _render_content(raw, rel, kinds),
                 }
         return targets
 
@@ -1108,11 +1116,11 @@ class ChatMemoryRepository:
     ) -> dict[str, Any]:
         raw_content = str(row["content"] or "")
         relation_data = _parse_relation_data(_row_value(row, "relation_data"))
-        rendered_content = _render_content(raw_content, relation_data)
+        content_kind = _parse_content_kind(row["content_kind"])
+        rendered_content = _render_content(raw_content, relation_data, content_kind)
         truncated = len(rendered_content) > preview_limit
         if truncated:
             rendered_content = rendered_content[:preview_limit].rstrip() + "…"
-        content_kind = _parse_content_kind(row["content_kind"])
         created_at_utc, created_at_local = self._time_pair(row["created_at"])
         reply_view = None
         if isinstance(relation_data, dict):
@@ -1279,12 +1287,15 @@ def _parse_relation_data(value: Any) -> dict[str, Any] | None:
     return {"v": 1, "mentions": mentions, "reply": reply, "media": media}
 
 
-def _render_content(template: str, relation_data: dict[str, Any] | None) -> str:
+def _render_content(
+    template: str,
+    relation_data: dict[str, Any] | None,
+    content_kind: list[str] | None = None,
+) -> str:
+    kinds = set(content_kind or [])
     if not relation_data:
-        value = template.replace(AT_TOKEN_ESCAPED, AT_TOKEN_LITERAL)
-        for prefix in _MEDIA_PREFIXES:
-            value = value.replace(f"⟦CM_LITERAL_{prefix}:", f"⟦CM_{prefix}:")
-        return _localize_pure_media_placeholder(value)
+        value = template.replace(_SENTINEL_LEFT, "⟦").replace(_SENTINEL_RIGHT, "⟧")
+        return _localize_pure_media_placeholder(value, kinds)
     mentions = relation_data.get("mentions") or []
     media = relation_data.get("media") or []
 
@@ -1305,9 +1316,7 @@ def _render_content(template: str, relation_data: dict[str, Any] | None) -> str:
 
     value = AT_TOKEN_RE.sub(replace, template)
     value = MEDIA_TOKEN_RE.sub(replace_media, value)
-    value = value.replace(AT_TOKEN_ESCAPED, AT_TOKEN_LITERAL)
-    for prefix in _MEDIA_PREFIXES:
-        value = value.replace(f"⟦CM_LITERAL_{prefix}:", f"⟦CM_{prefix}:")
+    value = value.replace(_SENTINEL_LEFT, "⟦").replace(_SENTINEL_RIGHT, "⟧")
     if not value.strip() and media:
         labels = [
             MEDIA_KIND_LABELS.get(str(item.get("kind") or ""), "")
@@ -1315,12 +1324,18 @@ def _render_content(template: str, relation_data: dict[str, Any] | None) -> str:
             if isinstance(item, dict)
         ]
         value = " ".join(label for label in labels if label)
-    # 仅当 media 非空（纯媒体占位）才本地化，避免把用户真的输入 "[image]" 四字误翻
-    return _localize_pure_media_placeholder(value) if media else value
+    # 仅当占位符对应的 kind 确实存在（media 条目或 content_kind）才本地化，
+    # 避免把用户真的输入 "[image]" 四字误翻。
+    media_kinds = {
+        str(item.get("kind") or "")
+        for item in media
+        if isinstance(item, dict)
+    }
+    return _localize_pure_media_placeholder(value, media_kinds)
 
 
-# 纯媒体正文存的英文占位（CM content_placeholder）：整串相等时本地化为中文标签，
-# 与混合消息 token 渲染出的 MEDIA_KIND_LABELS 保持一致。
+# 纯媒体正文存的英文占位（CM content_placeholder）：整串相等且对应 kind 存在时
+# 本地化为中文标签，与混合消息 token 渲染出的 MEDIA_KIND_LABELS 保持一致。
 _PURE_MEDIA_EN_PLACEHOLDERS = {
     "[image]": "⟦图片⟧",
     "[video]": "⟦视频⟧",
@@ -1332,11 +1347,14 @@ _PURE_MEDIA_EN_PLACEHOLDERS = {
 }
 
 
-def _localize_pure_media_placeholder(value: str) -> str:
+def _localize_pure_media_placeholder(value: str, kinds: set[str]) -> str:
     stripped = value.strip()
-    if stripped in _PURE_MEDIA_EN_PLACEHOLDERS:
-        return _PURE_MEDIA_EN_PLACEHOLDERS[stripped]
-    return value
+    if stripped not in _PURE_MEDIA_EN_PLACEHOLDERS:
+        return value
+    kind = stripped[1:-1]  # "[image]" -> "image"
+    if kind not in kinds:
+        return value
+    return _PURE_MEDIA_EN_PLACEHOLDERS[stripped]
 
 
 def _escape_like(value: str) -> str:

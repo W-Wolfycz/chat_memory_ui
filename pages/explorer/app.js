@@ -18,6 +18,7 @@ const state = {
   toolTotal: 0,
   toolRequestToken: 0,
   lastToolQuery: null,
+  mediaObjectUrls: [],
 };
 
 const FACET_SELECTORS = [
@@ -105,8 +106,10 @@ const ARCHIVE_MEDIA_KINDS = new Set(['image', 'video', 'voice', 'file']);
 function downloadMedia(mediaId, name) {
   // 优先走 Plugin Page 原生下载（带鉴权、直接取原始字节）；
   // 无 bridge 时回退 base64 → blob → <a download>。
+  // 用 Promise.resolve().then 包裹：bridge.download 同步抛错也会进入 reject，
+  // 调用方的 .catch 才能恢复按钮状态。
   if (bridge && typeof bridge.download === 'function') {
-    return Promise.resolve(bridge.download(`media/${mediaId}`, {}, name || 'download'));
+    return Promise.resolve().then(() => bridge.download(`media/${mediaId}`, {}, name || 'download'));
   }
   return fetchMediaObjectUrl(mediaId).then((url) => {
     const anchor = document.createElement('a');
@@ -170,6 +173,7 @@ function attachDetailMedia(root) {
       .then((response) => {
         const data = unwrap(response);
         const url = base64ToObjectUrl(data.data, data.mime);
+        state.mediaObjectUrls.push(url);
         if (kind === 'image') {
           element.outerHTML = `<img class="media-image thumb" src="${url}" alt="历史图片" title="双击查看原图" />`;
           const img = root.querySelector(`img.media-image[src="${url}"]`);
@@ -178,11 +182,14 @@ function attachDetailMedia(root) {
           element.src = url;
         }
       })
-      .catch(() => {
+      .catch((error) => {
+        const message = (error && error.message) ? error.message : '';
+        const hint = message.includes('过大') ? '（媒体过大，仅可下载）' : '（归档可能已清理，仍可尝试下载）';
         if (kind === 'image') {
-          element.innerHTML = '图片加载失败（归档可能已清理）';
+          element.innerHTML = `图片加载失败${hint}`;
         } else {
           element.classList.add('failed');
+          element.insertAdjacentHTML('afterend', `<div class="media-error">${kind} 加载失败${hint}</div>`);
         }
       });
   });
@@ -206,6 +213,8 @@ function bindImageFullView(img, mediaId, thumbUrl) {
       img.src = thumbUrl;
       img.classList.add('thumb');
       img.classList.remove('full');
+      // 切回缩略图后释放原图 objectURL，防反复切换泄漏
+      try { URL.revokeObjectURL(fullUrl); } catch (error) { /* ignore */ }
       fullUrl = null;
       return;
     }
@@ -213,6 +222,7 @@ function bindImageFullView(img, mediaId, thumbUrl) {
     fetchMediaObjectUrl(mediaId)
       .then((url) => {
         fullUrl = url;
+        state.mediaObjectUrls.push(url);
         img.src = url;
         img.classList.remove('thumb');
         img.classList.add('full');
@@ -803,7 +813,12 @@ function resetToolFilters() {
 }
 
 function closeDetail() {
+  state.mediaObjectUrls.forEach((url) => {
+    try { URL.revokeObjectURL(url); } catch (error) { /* ignore */ }
+  });
+  state.mediaObjectUrls = [];
   $('#detail-modal').classList.add('hidden');
+  $('#detail-content').innerHTML = '';
 }
 
 function switchSection(target) {
